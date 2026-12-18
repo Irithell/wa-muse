@@ -53,8 +53,7 @@ All protocol logic (`crypto.ts`, `syncd.ts`, `wire.ts`, `graphql.ts`, `media.ts`
 
 `downloadMuseMediaStream`, `downloadMuseMedia`, and `downloadMuseMediaToFile` delegate to `host.downloadMmsStream` (`downloadContentFromMessage`), enforce `maxBytes` both before downloading (via `descriptor.fileLength`) and during streaming (actual received byte count), compute SHA-256 incrementally, honor `AbortSignal`, and unlink partial files on any failure.
 
-### Known boundaries (deferred to Phase 2+)
+### Known boundaries (server-side & future scope)
 
-- Control/Data Plane VM tunnel (`HatchGenAbraAccessTokenMutation` -> `hatch-api.meta.ai/hatch/fetch_vms` -> `/v1/noise` for retroactive `/api/chats/list` and `/fs/*` workspace access).
-- Additional WWW GraphQL account/profile/quota queries (`WassBotProfileQuery`, `HatchContactsMuseStatusQuery`, `HatchSubscriptionGetMutation`).
+- **Hatch WWW GraphQL mutations & VM tunnel (`HatchGenAbraAccessTokenMutation`, `HatchSubscriptionGetMutation`, `HatchCvmWaitlistGetMutation`):** Live verification (`P2.3`) confirmed that while WWW GraphQL **queries** (`HatchLinkedStatusGetQuery`, `WassAccountListProfilesQuery`, `AiSubscriptionStateQuery`) succeed with HTTP 200 over `https://graph.whatsapp.com/graphql`, all `Hatch*` **mutations** return `field_exception` (`1675030`) for Companion Web canonical tokens (`https://graph.facebook.com/graphql` rejects WhatsApp canonical tokens with HTTP 400 code `190`). Consequently, the VM Control/Data Plane tunnel (`hatch-api.meta.ai` / `/v1/noise`) is currently blocked server-side for Companion Web sessions.
 - Upstream Baileys hook proposal for unknown SyncD `SyncActionValue` fields and `msmsg` bot message handlers.

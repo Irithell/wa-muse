@@ -199,11 +199,17 @@ Available RPC helpers:
 - `muse.decideApproval({ approvalId, decision, alwaysScope?, credentialId? }, options?)` -> `Promise<MuseRpcResult>`
 - `muse.selectPayment({ approvalId, paymentId }, options?)` -> `Promise<MuseRpcResult>`
 
-## Linked Channel Status & GraphQL `doc_id` Overrides
+## Account Status, Subscription Credits, WASS Profiles & GraphQL `doc_id` Overrides
 
 ```ts
 const status = await muse.getLinkedStatus()
 console.log(status.isPaired, status.channelFbid, status.vmType, status.vmState)
+
+const sub = await muse.getAiSubscriptionState()
+console.log(sub.tierFriendlyName, sub.remainingCredits, sub.refreshCreditsDate)
+
+const profiles = await muse.listWassProfiles('MUSE')
+const contacts = await muse.getContactsMuseStatus([{ recipientLid: '123456@lid' }])
 ```
 
 `getLinkedStatus()` exchanges an ephemeral RSA-2048 key over `<iq xmlns="w:mex">` (`WWWTradeNonceForAccessTokens`) once (deduplicated across concurrent calls) and caches the Canonical User Access Token in `MuseKeyStore`. If GraphQL returns HTTP 401/auth error, the cached token is invalidated without auto-retrying the single-use nonce.

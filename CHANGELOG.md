@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Outbound media pre-upload validations (`validateOutboundMedia`, `validateMmsUploadResult`, `DEFAULT_MAX_OUTBOUND_MEDIA_BYTES`) rejecting empty payloads, oversized files, blocked executable MIME types, and invalid MMS upload metadata.
 - Client-initiated `hatchMetadataSync` RPC support (`requestMetadata`, `bootstrap`, `fetchIdentity`, `decideApproval`, `selectPayment`) with `requestId` correlation, 60,000-byte payload limit, and `body_encoding: "gzip"` response decoding.
 - Structured identity fields (`name`, `avatarStatic`, `avatarVideos.{idle,working,making_something}`) on `MuseIdentityEvent`, `online` on `MuseAgentStatusEvent`, and typed `hitl` (`MuseHitlApprovalEvent`) and `notification` (`MuseNotificationEvent`) events.
+- WWW GraphQL metadata queries (`getAiSubscriptionState`, `listWassProfiles`, `getWassBotProfile`, `getContactsMuseStatus` and their standalone `fetch*` helpers) with configurable `MUSE_GRAPHQL_DOC_IDS`.
 
 ## [0.2.0] - 2026-12-18
 
