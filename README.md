@@ -1,6 +1,6 @@
 # wa-muse
 
-Muse / Hatch AI agent plugin for [Baileys](https://github.com/WhiskeySockets/Baileys): WASA end-to-end messaging, `msmsg` streaming responses, real-time agent status and identity events, linked channel inspection, and MMS media decryption.
+Muse / Hatch AI agent plugin for [Baileys](https://github.com/WhiskeySockets/Baileys): WASA end-to-end messaging, `msmsg` streaming responses, real-time agent status and identity events, linked channel inspection, and streaming MMS media decryption.
 
 Baileys stays the owner of the WhatsApp socket, Noise transport, Signal sessions, and App State SyncD. `wa-muse` attaches to a `WASocket` you already have and adds Muse protocol support without opening a second connection.
 
@@ -28,7 +28,6 @@ npm run build
 ## Quickstart
 
 ```ts
-import fs from 'node:fs'
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
@@ -47,12 +46,8 @@ async function start() {
     console.log('Muse root secret synced for', record.botJid)
   })
 
-  muse.on('status', (evt) => {
+  muse.ev.on('agent.status', (evt) => {
     console.log(`[${evt.sessionId}] ${evt.activityCode}: ${evt.activityText}`)
-  })
-
-  muse.on('stream', (chunk) => {
-    console.log(`(${chunk.editMode})`, chunk.text)
   })
 
   muse.on('error', (err) => {
@@ -77,12 +72,6 @@ async function start() {
       const reply = await muse.ask('Hello! Reply in one short sentence.', { timeoutMs: 60_000 })
       console.log('Reply:', reply.text)
 
-      for (const media of reply.media) {
-        const bytes = await muse.downloadMedia(media)
-        const filename = media.filename ?? `muse-media-${Date.now()}.bin`
-        fs.writeFileSync(filename, bytes)
-      }
-
       muse.destroy()
       sock.end(undefined)
     }
@@ -92,73 +81,83 @@ async function start() {
 await start()
 ```
 
-## Sending Messages
+## Sending Messages & Streaming
 
-### `muse.sendText(text, options?)`
+### `muse.sendMessage(content, options?)` / `muse.sendText(text, options?)`
 
-Sends a WASA end-to-end encrypted message to the linked `@bot` JID (`SecretEncryptedMessage` inside Signal) and simultaneously sends a plaintext `deviceSentMessage` to your own primary device so the official WhatsApp client renders the message cleanly without a compatibility tombstone.
+Sends a WASA end-to-end encrypted message to the linked `@bot` JID (`SecretEncryptedMessage` inside Signal) and simultaneously sends a plaintext `deviceSentMessage` to your own primary device so the official WhatsApp client renders the message cleanly without a compatibility tombstone. `sendText(text, options)` is an alias for `sendMessage({ text }, options)`.
 
 ```ts
-const sent = await muse.sendText('Summarize my last note', {
-  timezone: 'UTC',
-  ackTimeoutMs: 15_000,
-  syncOwnDevice: true,
-})
+const sent = await muse.sendMessage(
+  { text: 'Summarize my last note' },
+  { timezone: 'UTC', ackTimeoutMs: 15_000, syncOwnDevice: true },
+)
 console.log(sent.stanzaId, sent.botJid, sent.ack)
 ```
 
-### `muse.ask(text, options?)`
+### `muse.ask(text, options?)` & `muse.askStream(text, options?)`
 
-Sends `text` via `sendText()` and resolves with the final `MuseIncomingMessage` (`edit="last"`, `edit="full"`, or non-edited reply). Rejects with `DOMException(..., 'TimeoutError')` if `timeoutMs` (default `60_000`) elapses or if the socket disconnects.
+- `ask()` sends `text` and resolves with the final `MuseIncomingMessage` (`edit="last"` or `edit="full"`).
+- `askStream()` returns an `AsyncIterable<MuseMessage>` yielding each cumulative streaming update (`status: 'streaming'`) followed by the final reply (`status: 'final'`).
+- Concurrent `ask()` / `askStream()` calls targeting the same `botJid` are serialized automatically so replies never cross wires.
 
 ```ts
-const reply = await muse.ask('Generate a simple illustration of a cat', {
-  timeoutMs: 90_000,
-})
-console.log(reply.text, reply.sessionId, reply.media.length)
+for await (const chunk of muse.askStream('Explain WASA in two sentences', { timeoutMs: 60_000 })) {
+  console.log(`[${chunk.status}]`, chunk.text)
+}
 ```
 
-## Streaming & Events
+## Events (`muse.ev` and `MuseManager`)
 
-`MuseManager` is a typed `EventEmitter`. Every event emitted by Muse over `<enc v="2" type="msmsg">` is decrypted and parsed automatically:
+`muse.ev` exposes Baileys-style typed events in parallel with `MuseManager`'s direct `EventEmitter` events:
 
-| Event | Payload | Description |
-| --- | --- | --- |
-| `ready` | `WasaRootSecretRecord` | Active 32-byte WASA `root_secret` captured from App State SyncD (field `89`). |
-| `status` | `MuseAgentStatusEvent` | Real-time agent telemetry (`activityCode`, `activityText`, `agentId`, `sessionId`, `isThread`, `seq`). |
-| `identity` | `MuseIdentityEvent` | Agent profile/avatar update (`media` descriptors + `raw` payload). |
-| `bootstrap` | `MuseBootstrapEvent` | `channel.bootstrap` response listing accepted event streams. |
-| `event` | `MuseGenericControlEvent` | Other Hatch control events (`hitl.approval_record`, `notification`, `activity.updated`, etc.). |
-| `stream` | `MuseIncomingMessage` | Intermediate streaming chunks (`edit="first"` and `edit="inner"`). |
-| `message` | `MuseIncomingMessage` | Final response (`edit="last"`, `edit="full"`, or single-shot), including `text`, `sections`, `sessionId`, and `media`. |
-| `receipt` | `StanzaAckEvent` | Delivery and `read` receipts from `@bot`. |
-| `error` | `Error` | Asynchronous errors raised while handling incoming stanzas. |
+| `muse.ev` event | Direct event | Payload | Description |
+| --- | --- | --- | --- |
+| `messages.upsert` | `message` | `{ messages: MuseMessage[], type: 'notify' }` / `MuseIncomingMessage` | Final assistant reply (`edit="last"` / `edit="full"`). |
+| `messages.update` | `stream` | `MuseMessage[]` / `MuseIncomingMessage` | Intermediate cumulative streaming chunks (`edit="first"` / `edit="inner"`). |
+| `agent.status` | `status` | `MuseAgentStatusEvent` | Real-time agent telemetry (`activityCode`, `activityText`, `sessionId`, `seq`). |
+| `agent.identity` | `identity` | `MuseIdentityEvent` | Agent profile/avatar update (`media` tagged `kind: 'avatar'`). |
+| `connection.update` | — | `{ connected: boolean }` | Socket open/close state from the attached host. |
+| — | `ready` | `WasaRootSecretRecord` | Active 32-byte WASA `root_secret` captured from SyncD field `89`. |
+| — | `bootstrap` | `MuseBootstrapEvent` | `channel.bootstrap` response listing accepted event streams. |
+| — | `event` | `MuseGenericControlEvent` | Other Hatch control events (`hitl.approval_record`, `notification`, etc.). |
+| — | `receipt` | `StanzaAckEvent` | Delivery and `read` receipts from `@bot`. |
+| — | `debug` | `MuseDebugEvent` | Sanitized diagnostic reasons for dropped/unhandled stanzas (`no_root_secret`, `decrypt_failed`, `unknown_control_event`, etc.). Zero overhead when no listener is attached. |
+| — | `error` | `Error` | Asynchronous errors raised while handling incoming stanzas. |
 
-## Downloading Media
+## Downloading Media (Selective & Streaming)
 
-Media generated by Muse (images in `richResponseMessage` via `passthrough_payload.jarvis_envelope`) and agent avatars (`identity.updated`) are exposed as `MuseMediaDescriptor[]` on `message.media` and `identity.media`.
+Media is **never** downloaded automatically. Every `MuseMediaDescriptor` includes a deterministic `id`, `kind` (`'generated' | 'attachment' | 'avatar' | 'unknown'`), and `origin` (`'file_metadata' | 'identity' | 'scan'`), so you can filter explicitly before downloading:
 
 ```ts
-muse.on('message', async (msg) => {
-  for (const media of msg.media) {
-    const bytes = await muse.downloadMedia(media)
-    console.log(media.mimeType, media.mediaType, bytes.length)
+muse.ev.on('messages.upsert', async ({ messages }) => {
+  for (const msg of messages) {
+    const generated = msg.media.filter((item) => item.kind === 'generated')
+    for (const item of generated) {
+      const result = await muse.downloadMediaToFile(item, `./out/${item.id.slice(0, 12)}.bin`, {
+        maxBytes: 10 * 1024 * 1024,
+        verifyHash: true,
+      })
+      console.log('Saved', result.bytesWritten, 'bytes, sha256=', result.sha256)
+    }
   }
 })
 ```
 
-`downloadMedia()` downloads and decrypts from WhatsApp MMS (`mmg.whatsapp.net`) using Baileys' `MediaType` HKDF mapping and verifies the decrypted bytes against `media.fileSha256` with `crypto.timingSafeEqual` (disable with `{ verifyHash: false }`).
+Available download helpers:
+
+- `muse.downloadMedia(desc, { maxBytes?, verifyHash?, signal? })` -> `Promise<Uint8Array>`
+- `muse.downloadMediaStream(desc, { maxBytes?, signal? })` -> `Promise<Readable>`
+- `muse.downloadMediaToFile(desc, filePath, { maxBytes?, verifyHash?, signal? })` -> `Promise<{ bytesWritten, sha256 }>` (deletes partial files automatically on hash mismatch, size limit, or abort)
 
 ## Linked Channel Status & GraphQL `doc_id` Overrides
-
-Inspect the linked Muse channel over WhatsApp's WWW GraphQL endpoint:
 
 ```ts
 const status = await muse.getLinkedStatus()
 console.log(status.isPaired, status.channelFbid, status.vmType, status.vmState)
 ```
 
-`getLinkedStatus()` exchanges an ephemeral RSA-2048 key over `<iq xmlns="w:mex">` (`WWWTradeNonceForAccessTokens`) once and caches the resulting Canonical User Access Token in `MuseKeyStore`.
+`getLinkedStatus()` exchanges an ephemeral RSA-2048 key over `<iq xmlns="w:mex">` (`WWWTradeNonceForAccessTokens`) once (deduplicated across concurrent calls) and caches the Canonical User Access Token in `MuseKeyStore`. If GraphQL returns HTTP 401/auth error, the cached token is invalidated without auto-retrying the single-use nonce.
 
 If Meta rotates persisted GraphQL `doc_id`s in a future WhatsApp release, override them without waiting for a new package release:
 
@@ -173,28 +172,15 @@ const muse = createMuseManager(sock, {
 
 ## Persistence (`MuseKeyStore`)
 
-By default, `createMuseManager(sock)` uses an in-memory `MuseKeyStore` (`createMemoryMuseKeyStore()`). In production, pass a persistent `MuseKeyStore` backed by your own database (SQL, Redis, MongoDB, etc.) so both `wasa-root-secret` and `canonical-token` survive restarts — especially important because the `server_cache` nonce used for `canonical-token` is single-use per device pairing.
+By default, `createMuseManager(sock)` uses an in-memory `MuseKeyStore` (`createMemoryMuseKeyStore()`). In production, pass a persistent `MuseKeyStore` backed by your own database so both `wasa-root-secret` and `canonical-token` survive restarts — especially important because the `server_cache` nonce used for `canonical-token` is single-use per device pairing.
 
-```ts
-import type { MuseKeyStore } from 'wa-muse'
+Keys are namespaced by your account JID (`ownLid ?? ownPn`), with transparent read fallback to legacy `'default'` keys. **Encrypt stored records at rest** (e.g. envelope encryption / KMS) because `wasa-root-secret` and `canonical-token` grant full access to decrypt Muse messages and call Meta GraphQL endpoints.
 
-const store: MuseKeyStore = {
-  async get(type, ids) {
-    // Load records by (type, id) from your database
-  },
-  async set(data) {
-    // Persist or delete (when value is null) records in your database
-  },
-}
+## Limitations & Security
 
-const muse = createMuseManager(sock, { store })
-```
-
-`MuseKeyStore` follows the same `get(type, ids)` / `set(data)` / `clear?()` contract as Baileys' `SignalKeyStore`, with binary secrets represented as `Uint8Array`.
-
-## Custom Transport (`MuseHost`)
-
-All protocol logic depends only on the `MuseHost` interface, not directly on `WASocket`. `createMuseManager()` accepts either a Baileys `WASocket` (wrapping it with `createBaileysMuseHost(sock)`) or any custom `MuseHost` implementation for unit testing or alternative transports.
+- **One socket per process:** Baileys does not yet expose a hook for unknown SyncD `SyncActionValue` fields, so `createBaileysMuseHost()` observes `proto.SyncActionData.decode` globally, gated by each host's active `resyncAppState()` window. Running multiple WhatsApp accounts in the same Node.js process can still race if two hosts call `resyncAppState()` concurrently; isolate accounts in separate processes.
+- **One in-flight `ask()` per `botJid`:** Live protocol analysis confirmed `<meta target_id>` carries the `root_secret` stanza ID rather than the user's question ID, and `session_id` is thread-level. `ask()` and `askStream()` therefore serialize prompts per `botJid`.
+- **Reverse-engineered protocol & account risk:** Muse/Hatch is an undocumented Meta/WhatsApp protocol. Wire formats, protobuf fields, or GraphQL `doc_id`s may change without notice, and automated usage carries a risk of account restriction or ban. Use at your own risk.
 
 ## Examples & Development
 
@@ -202,10 +188,11 @@ Run the included examples against an existing Baileys auth directory:
 
 ```sh
 MUSE_AUTH_DIR=./.auth npx tsx examples/basic-chat.ts "Hello! Reply in one short sentence."
+MUSE_AUTH_DIR=./.auth npx tsx examples/media-select.ts "Generate a minimalist illustration of a cat"
 MUSE_AUTH_DIR=./.auth npx tsx examples/listen-events.ts
 ```
 
-Run typecheck, unit/integration tests, and build:
+Run typecheck, tests, and build:
 
 ```sh
 npm run typecheck
@@ -213,7 +200,7 @@ npm test
 npm run build
 ```
 
-See [DESIGN.md](./DESIGN.md) for wire-format details, cryptography, and current scope boundaries.
+See [DESIGN.md](./DESIGN.md) for wire-format details, cryptography, verified hypotheses, and Phase 2 scope.
 
 ## License
 

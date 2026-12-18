@@ -17,10 +17,10 @@ All protocol logic (`crypto.ts`, `syncd.ts`, `wire.ts`, `graphql.ts`, `media.ts`
 | `ensureBotSession(botJid)` | `validateSession(botJid)` -> `<iq xmlns="encrypt" type="get"><key><user jid="...@bot"/></key></iq>` + `parseAndInjectE2ESessions` |
 | `encryptSignal(jid, data)` | `signalRepository.encryptMessage` |
 | `watchAck(stanzaId, timeoutMs)` | `ws.on('TAG:' + stanzaId)` + `connection.update` cleanup + `DOMException('TimeoutError')` |
-| `resyncAppState(force)` | `sock.resyncAppState(ALL_WA_PATCH_NAMES, force)` |
-| `downloadMms(request)` | `downloadContentFromMessage` |
+| `resyncAppState(force)` | `sock.resyncAppState(ALL_WA_PATCH_NAMES, force)` (tracks per-host active resync window) |
+| `downloadMmsStream(request)` / `downloadMms(request)` | `downloadContentFromMessage` |
 | `onMsmsg` / `onReceipt` | `ws.on('CB:message')` / `ws.on('CB:receipt')` filtered to `@bot`, returning disposers |
-| `onSyncDRootSecret` | ref-counted observer on `proto.SyncActionData.decode` extracting `SyncActionValue` field `89` |
+| `onSyncDRootSecret` | ref-counted observer on `proto.SyncActionData.decode` extracting `SyncActionValue` field `89`, gated by the host's `resyncAppState` window |
 
 ### Asymmetric E2E messaging (WASA outbound vs. `msmsg` inbound)
 
@@ -28,18 +28,32 @@ All protocol logic (`crypto.ts`, `syncd.ts`, `wire.ts`, `graphql.ts`, `media.ts`
 - **Key derivation:** Two-step HKDF-SHA256 (`salt = 0x00*32`):
   1. `botMessageKey = HKDF-SHA256(rootSecret, "Bot Message", 32)`
   2. `messageKey = HKDF-SHA256(botMessageKey, stanzaId + senderLidJid + botJid, 32)`
-  3. `AAD = UTF8(stanzaId) || 0x00 || UTF8(senderLidJid)`
+  3. Outbound AAD: `UTF8(stanzaId) || 0x00 || UTF8(senderLidJid)`; Inbound `msmsg` AAD: `UTF8(stanzaId) || 0x00 || UTF8(botJid)`.
 - **Outbound (`Companion -> @bot`):** The inner `proto.Message` (`conversation` + `botMetadata.{timezone,capabilityMetadata}`) is encrypted with AES-256-GCM into `proto.Message.secretEncryptedMessage`, then Signal-encrypted for `<botJid>` (with `<device-identity>` attached on `pkmsg`). Simultaneously, a plaintext `deviceSentMessage` is Signal-encrypted for the user's own primary device so the official client renders the sent message cleanly without a compatibility tombstone.
-- **Inbound (`@bot -> Companion`):** Arrives in `<enc v="2" type="msmsg">` carrying a `proto.MessageSecretMessage` (`version = 2`, 12-byte IV, AES-256-GCM ciphertext + 16-byte tag over padded `proto.Message`). Decrypted payloads are decoded with `proto.Message.decode`:
+- **Inbound (`@bot -> Companion`):** Arrives in `<enc v="2" type="msmsg">` carrying a `proto.MessageSecretMessage` (`version = 2`, 12-byte IV, AES-256-GCM ciphertext + 16-byte tag).
+  - **Padding behavior (live-verified):** Live Muse `msmsg` payloads are unpadded raw protobufs (e.g., trailing ASCII `'4'` = `0x34`). Baileys' `unpadRandomMax16` blindly strips `buf[buf.length - 1]` bytes and corrupts live Muse replies; `decryptMsmsgPayload` therefore keeps `stripValidPkcs7Padding`, which strips valid 1..16-byte PKCS#7 padding when present and preserves unpadded protobufs.
   - `protocolMessage.aiMetadataOperation.hatchMetadataSync.data` -> Hatch JSON control/telemetry events (`agent.status`, `identity.updated`, `channel.bootstrap`, `hitl.approval_record`, etc.).
   - `richResponseMessage.unifiedResponse.{data,gzipData}` (and `protocolMessage.editedMessage.richResponseMessage`) -> streaming text sections and `passthrough_payload.jarvis_envelope` (`stream_event_row` + `file_metadata[*].encrypted_media`).
 
-### Media pipeline (`src/media.ts`)
+### Verified protocol semantics (P1.8)
 
-Embedded media descriptors from `jarvis_envelope.file_metadata` and `identity.updated` carry standard WhatsApp MMS credentials (`direct_path`, `media_key_b64`, `file_sha256_b64`, `media_type`, `mime_type`). `downloadMuseMedia` delegates decryption to `host.downloadMms` using Baileys' `MediaType` mapping (`MEDIA_HKDF_KEY_MAPPING`) and verifies the decrypted bytes against `fileSha256` with `crypto.timingSafeEqual`.
+1. **Media classification (`src/wire.ts`):**
+   - `parseRichResponseMessage` first extracts from `jarvis_envelope.file_metadata[*]` (`kind: 'generated'`, `origin: 'file_metadata'`), reading `filename`/`size_bytes`/`mime_type` directly from each `file_metadata` entry.
+   - Only when `file_metadata` yields no items does it fall back to recursive scanning (`kind: 'unknown'`, `origin: 'scan'`), without propagating parent `filename`/`mimeType`/`fileLength` into nested objects that carry their own `direct_path`.
+   - `identity.updated` tags all extracted descriptors as `kind: 'avatar'`, `origin: 'identity'`.
+   - All descriptors receive a deterministic `id` (`hex(fileSha256)` or `sha256(directPath)`) and are deduplicated by `id`.
+2. **Cumulative streaming chunks:** Live `first` -> `inner` -> `last` responses confirmed that both `stream_event_row.display_text` and `sections[].view_model.primitive.text` are **cumulative** (each chunk contains the full accumulated text so far).
+3. **Question/answer correlation:** Live stanzas confirmed `<meta target_id>` (`targetSecretId`) always equals the `root_secret` carrier stanza ID (not the user's question ID), `session_id` is thread-scoped, and `reply_to_message_id` is empty (`""`). `ask()` and `askStream()` therefore serialize prompts per `botJid` via an internal queue.
+4. **Baileys `msmsg` handler overlap (audited, not altered):** In Baileys `7.2.4` (`lib/Socket/messages-recv.js`, `handleBotMessage`), Baileys' own `CB:message` listener inspects `<enc type="msmsg">`, looks up `metaNode.attrs.target_id` in `messageSecretStore`, fails to find the WASA `root_secret`, and sends a NACK (`495` / `MissingMessageSecret`). Mitigating this cleanly requires either injecting WASA secrets into Baileys' store or upstreaming a Baileys `msmsg` / SyncD hook in a follow-up change.
+5. **Store isolation & SyncD window:** Store keys for `wasa-root-secret` and `canonical-token` are namespaced by `ownLid ?? ownPn` with transparent fallback to `'default'`. `createBaileysMuseHost()` gates SyncD field-89 delivery to the host's active `resyncAppState()` window; because `proto.SyncActionData.decode` is still a process-global patch, production deployments should run one WhatsApp socket per process.
+
+### Streaming media pipeline (`src/media.ts`)
+
+`downloadMuseMediaStream`, `downloadMuseMedia`, and `downloadMuseMediaToFile` delegate to `host.downloadMmsStream` (`downloadContentFromMessage`), enforce `maxBytes` both before downloading (via `descriptor.fileLength`) and during streaming (actual received byte count), compute SHA-256 incrementally, honor `AbortSignal`, and unlink partial files on any failure.
 
 ### Known boundaries (deferred to Phase 2)
 
 - Control/Data Plane VM tunnel (`HatchGenAbraAccessTokenMutation` -> `hatch-api.meta.ai/hatch/fetch_vms` -> `/v1/noise` for retroactive `/api/chats/list` and `/fs/*` workspace access).
 - Client-initiated WASA RPCs (`channel.bootstrap` over `hatchMetadataSync`).
 - Outbound media upload (`imageMessage`/`documentMessage` wrapped in `SecretEncryptedMessage`).
+- Upstream Baileys hook proposal for unknown SyncD `SyncActionValue` fields and `msmsg` bot message handlers.

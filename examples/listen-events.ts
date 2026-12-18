@@ -43,6 +43,10 @@ async function start(): Promise<void> {
     console.log(`[message] [${msg.sessionId ?? 'main'}] ${msg.text} (media=${msg.media.length})`);
   });
 
+  muse.on('debug', (info) => {
+    console.log(`[debug] reason=${info.reason} stanzaId=${info.stanzaId ?? '-'}`);
+  });
+
   muse.on('error', (err) => {
     console.error('[error]', err.message);
   });
