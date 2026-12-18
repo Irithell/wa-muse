@@ -9,6 +9,7 @@ function createMockSocket() {
   const evEmitter = new EventEmitter();
   const sentNodes: BinaryNode[] = [];
   const queriedNodes: BinaryNode[] = [];
+  const keyUpdates: Array<Record<string, unknown>> = [];
   let sessionExists = false;
 
   const sock = {
@@ -17,6 +18,11 @@ function createMockSocket() {
         me: {
           id: '5511999999999:12@s.whatsapp.net',
           lid: '10000000000001:12@lid',
+        },
+      },
+      keys: {
+        set: async (data: Record<string, unknown>) => {
+          keyUpdates.push(data);
         },
       },
     },
@@ -47,6 +53,7 @@ function createMockSocket() {
     evEmitter,
     sentNodes,
     queriedNodes,
+    keyUpdates,
     setSessionExists: (value: boolean) => {
       sessionExists = value;
     },
@@ -211,5 +218,22 @@ describe('baileys-host', () => {
       disposeA();
       disposeB();
     }
+  });
+
+  it('resets app-state-sync-version for WASA collections only when resyncAppState(true) is forced', async () => {
+    const mock = createMockSocket();
+    const host = createBaileysMuseHost(mock.sock);
+
+    await host.resyncAppState(false);
+    assert.equal(mock.keyUpdates.length, 0);
+
+    await host.resyncAppState(true);
+    assert.equal(mock.keyUpdates.length, 1);
+    assert.deepEqual(mock.keyUpdates[0], {
+      'app-state-sync-version': {
+        critical_unblock_low: null,
+        regular_low: null,
+      },
+    });
   });
 });
