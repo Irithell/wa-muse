@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Baileys-style API layer: `muse.sendMessage({ text }, options?)`, typed `muse.ev` emitter (`messages.upsert`, `messages.update`, `agent.status`, `agent.identity`, `connection.update`), and `muse.askStream(text, options?)` async iterable.
+- High-level messaging and event APIs: `muse.sendMessage({ text }, options?)`, typed `muse.ev` emitter (`messages.upsert`, `messages.update`, `agent.status`, `agent.identity`, `connection.update`), and `muse.askStream(text, options?)` async iterable.
 - Media classification and deterministic deduplication on `MuseMediaDescriptor` (`id`, `kind: 'generated' | 'attachment' | 'avatar' | 'unknown'`, `origin: 'file_metadata' | 'identity' | 'scan'`).
 - Streaming MMS downloads with `downloadMediaStream()`, `downloadMediaToFile()`, `maxBytes` pre-check and mid-stream enforcement, incremental SHA-256 verification, `AbortSignal`, and automatic cleanup of partial files on failure.
 - `debug` event (`MuseDebugEvent` / `MuseDropReason`) replacing silent drops in `handleIncomingMsmsg` with lazy payload sanitization.
@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Deduplicated concurrent `fetchCanonicalAccessToken()` exchanges into a single MEX nonce trade and invalidated cached tokens on HTTP 401/auth errors without auto-retrying the single-use nonce.
 - Namespaced `wasa-root-secret` and `canonical-token` store keys by own account JID (`ownLid ?? ownPn`) with transparent fallback to legacy `'default'` keys.
 - Gated SyncD field-89 delivery in `createBaileysMuseHost()` to the host's active `resyncAppState()` window.
+- Reset `app-state-sync-version` for all `ALL_WA_PATCH_NAMES` collections when `resyncAppState(true)` is forced, enabling `wasa_root_secret` capture on already-synced sessions with a fresh `MuseKeyStore`.
 
 ### Deprecated
 
