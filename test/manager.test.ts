@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
 import { describe, it } from 'node:test';
 import { proto, unpadRandomMax16 } from 'baileys';
 import { decryptWasaMessage, encryptMsmsgPayload } from '../src/crypto.js';
@@ -9,7 +10,12 @@ import type {
   MuseHost,
   StanzaAckEvent,
 } from '../src/host.js';
-import { createMuseManager } from '../src/manager.js';
+import {
+  createMuseManager,
+  type MuseEditMode,
+  type MuseMessage,
+  type MuseMessageContent,
+} from '../src/manager.js';
 import { createMemoryMuseKeyStore, type WasaRootSecretRecord } from '../src/store.js';
 
 function createFakeHost() {
@@ -50,6 +56,7 @@ function createFakeHost() {
       resyncCalls += 1;
     },
     downloadMms: async () => new Uint8Array([1, 2, 3]),
+    downloadMmsStream: async () => Readable.from([Buffer.from([1, 2, 3])]),
     onMsmsg: (handler) => {
       msmsgHandler = handler;
       return () => {
@@ -283,10 +290,539 @@ describe('manager', () => {
     await store.set({ 'wasa-root-secret': { default: rootRecord } });
     const muse = createMuseManager(fake.host, { store });
 
-    const pending = muse.ask('hello', { timeoutMs: 5_000 });
+    const pendingA = muse.ask('hello 1', { timeoutMs: 5_000 });
+    const pendingB = muse.ask('hello 2', { timeoutMs: 5_000 });
     await new Promise((resolve) => setTimeout(resolve, 10));
     muse.destroy();
 
-    await assert.rejects(pending, /MuseManager destroyed/);
+    await assert.rejects(pendingA, /MuseManager destroyed/);
+    await assert.rejects(pendingB, /MuseManager destroyed/);
+  });
+
+  it('serializes concurrent ask() calls per botJid so each receives its own reply', async () => {
+    const fake = createFakeHost();
+    const store = createMemoryMuseKeyStore();
+    await store.set({ 'wasa-root-secret': { default: rootRecord } });
+    const muse = createMuseManager(fake.host, { store });
+
+    const emitReply = async (id: string, text: string): Promise<void> => {
+      const replyProto = proto.Message.encode({
+        richResponseMessage: {
+          unifiedResponse: {
+            data: Buffer.from(
+              JSON.stringify({
+                response_id: `resp-${id}`,
+                sections: [{ view_model: { primitive: { text } } }],
+              }),
+              'utf8',
+            ),
+          },
+        },
+      }).finish();
+      await fake.emitMsmsg({
+        stanzaId: id,
+        from: botJid,
+        editMode: 'full',
+        editTargetId: '',
+        encBytes: encryptMsmsgPayload({
+          rootSecret,
+          stanzaId: id,
+          senderLidJid: selfLid,
+          botJid,
+          plaintext: replyProto,
+        }),
+      });
+    };
+
+    const p1 = muse.ask('first question', { timeoutMs: 5_000 });
+    const p2 = muse.ask('second question', { timeoutMs: 5_000 });
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(fake.sentNodes.length, 1);
+
+    await emitReply('REPLY_1', 'answer one');
+    const r1 = await p1;
+    assert.equal(r1.text, 'answer one');
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(fake.sentNodes.length, 2);
+
+    await emitReply('REPLY_2', 'answer two');
+    const r2 = await p2;
+    assert.equal(r2.text, 'answer two');
+
+    muse.destroy();
+  });
+
+  it('isolates sendText failures so a failed ask() does not reject another queued ask()', async () => {
+    const fake = createFakeHost();
+    const store = createMemoryMuseKeyStore();
+    await store.set({ 'wasa-root-secret': { default: rootRecord } });
+
+    let sendCount = 0;
+    const origSendNode = fake.host.sendNode;
+    fake.host.sendNode = async (node) => {
+      sendCount += 1;
+      if (sendCount === 1) {
+        throw new Error('transient network error');
+      }
+      await origSendNode(node);
+    };
+
+    const muse = createMuseManager(fake.host, { store });
+
+    const failedAsk = muse.ask('will fail', { timeoutMs: 5_000 });
+    const succeededAsk = muse.ask('will succeed', { timeoutMs: 5_000 });
+
+    await assert.rejects(failedAsk, /transient network error/);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const replyProto = proto.Message.encode({
+      richResponseMessage: {
+        unifiedResponse: {
+          data: Buffer.from(
+            JSON.stringify({
+              response_id: 'resp-ok',
+              sections: [{ view_model: { primitive: { text: 'second ok' } } }],
+            }),
+            'utf8',
+          ),
+        },
+      },
+    }).finish();
+    await fake.emitMsmsg({
+      stanzaId: 'REPLY_OK',
+      from: botJid,
+      editMode: 'full',
+      editTargetId: '',
+      encBytes: encryptMsmsgPayload({
+        rootSecret,
+        stanzaId: 'REPLY_OK',
+        senderLidJid: selfLid,
+        botJid,
+        plaintext: replyProto,
+      }),
+    });
+
+    const reply = await succeededAsk;
+    assert.equal(reply.text, 'second ok');
+    muse.destroy();
+  });
+
+  it('runs 20 ask() calls without triggering MaxListenersExceededWarning', async () => {
+    const fake = createFakeHost();
+    const store = createMemoryMuseKeyStore();
+    await store.set({ 'wasa-root-secret': { default: rootRecord } });
+    const muse = createMuseManager(fake.host, { store });
+
+    const warnings: Error[] = [];
+    const onWarning = (warning: Error): void => {
+      warnings.push(warning);
+    };
+    process.on('warning', onWarning);
+
+    try {
+      const promises: Array<Promise<{ text: string }>> = [];
+      for (let i = 0; i < 20; i += 1) {
+        promises.push(muse.ask(`q-${i}`, { timeoutMs: 5_000 }));
+      }
+      assert.equal(muse.listenerCount('message'), 0);
+
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const replyProto = proto.Message.encode({
+          richResponseMessage: {
+            unifiedResponse: {
+              data: Buffer.from(
+                JSON.stringify({
+                  response_id: `resp-${i}`,
+                  sections: [{ view_model: { primitive: { text: `a-${i}` } } }],
+                }),
+                'utf8',
+              ),
+            },
+          },
+        }).finish();
+        await fake.emitMsmsg({
+          stanzaId: `IN_${i}`,
+          from: botJid,
+          editMode: 'full',
+          editTargetId: '',
+          encBytes: encryptMsmsgPayload({
+            rootSecret,
+            stanzaId: `IN_${i}`,
+            senderLidJid: selfLid,
+            botJid,
+            plaintext: replyProto,
+          }),
+        });
+      }
+
+      const results = await Promise.all(promises);
+      assert.equal(results.length, 20);
+      assert.equal(results[19]?.text, 'a-19');
+      assert.equal(
+        warnings.filter((w) => w.name === 'MaxListenersExceededWarning').length,
+        0,
+      );
+    } finally {
+      process.off('warning', onWarning);
+      muse.destroy();
+    }
+  });
+
+  it('emits sanitized debug events for every msmsg drop reason instead of silently dropping', async () => {
+    const fake = createFakeHost();
+    const store = createMemoryMuseKeyStore();
+    const muse = createMuseManager(fake.host, { store });
+
+    const debugEvents: Array<{ reason: string; stanzaId?: string; detail?: unknown }> = [];
+    muse.on('debug', (evt) => {
+      debugEvents.push(evt);
+    });
+
+    await fake.emitMsmsg({
+      stanzaId: 'DROP_NO_SECRET',
+      from: botJid,
+      editMode: 'full',
+      editTargetId: '',
+      encBytes: new Uint8Array([1, 2, 3]),
+    });
+
+    await store.set({ 'wasa-root-secret': { default: rootRecord } });
+
+    const origOwnLid = fake.host.ownLid;
+    const origOwnPn = fake.host.ownPn;
+    fake.host.ownLid = () => undefined;
+    fake.host.ownPn = () => undefined;
+    await fake.emitMsmsg({
+      stanzaId: 'DROP_NO_SELF',
+      from: botJid,
+      editMode: 'full',
+      editTargetId: '',
+      encBytes: new Uint8Array([1, 2, 3]),
+    });
+    fake.host.ownLid = origOwnLid;
+    fake.host.ownPn = origOwnPn;
+
+    await fake.emitMsmsg({
+      stanzaId: 'DROP_DECRYPT',
+      from: botJid,
+      editMode: 'full',
+      editTargetId: '',
+      encBytes: new Uint8Array([1, 2, 3, 4]),
+    });
+
+    await fake.emitMsmsg({
+      stanzaId: 'DROP_PARSE',
+      from: botJid,
+      editMode: 'full',
+      editTargetId: '',
+      encBytes: encryptMsmsgPayload({
+        rootSecret,
+        stanzaId: 'DROP_PARSE',
+        senderLidJid: selfLid,
+        botJid,
+        plaintext: new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff]),
+      }),
+    });
+
+    const unknownControlProto = proto.Message.encode({
+      protocolMessage: {
+        type: proto.Message.ProtocolMessage.Type.AI_METADATA_OPERATION,
+        aiMetadataOperation: {
+          hatchMetadataSync: {
+            data: Buffer.from(
+              JSON.stringify({
+                version: 1,
+                type: 'unexpected',
+                secret_token: 'super-secret-value',
+              }),
+              'utf8',
+            ),
+          },
+        },
+      },
+    }).finish();
+    await fake.emitMsmsg({
+      stanzaId: 'DROP_UNKNOWN_CTRL',
+      from: botJid,
+      editMode: 'full',
+      editTargetId: '',
+      encBytes: encryptMsmsgPayload({
+        rootSecret,
+        stanzaId: 'DROP_UNKNOWN_CTRL',
+        senderLidJid: selfLid,
+        botJid,
+        plaintext: unknownControlProto,
+      }),
+    });
+
+    const noPayloadProto = proto.Message.encode({
+      conversation: 'plain non-rich message',
+    }).finish();
+    await fake.emitMsmsg({
+      stanzaId: 'DROP_NO_PAYLOAD',
+      from: botJid,
+      editMode: 'full',
+      editTargetId: '',
+      encBytes: encryptMsmsgPayload({
+        rootSecret,
+        stanzaId: 'DROP_NO_PAYLOAD',
+        senderLidJid: selfLid,
+        botJid,
+        plaintext: noPayloadProto,
+      }),
+    });
+
+    assert.deepEqual(
+      debugEvents.map((e) => [e.stanzaId, e.reason]),
+      [
+        ['DROP_NO_SECRET', 'no_root_secret'],
+        ['DROP_NO_SELF', 'no_self_jid'],
+        ['DROP_DECRYPT', 'decrypt_failed'],
+        ['DROP_PARSE', 'parse_failed'],
+        ['DROP_UNKNOWN_CTRL', 'unknown_control_event'],
+        ['DROP_NO_PAYLOAD', 'no_payload'],
+      ],
+    );
+
+    const unknownCtrlDetail = debugEvents[4]?.detail as Record<string, unknown>;
+    assert.match(String(unknownCtrlDetail.secret_token), /^<redacted:/);
+
+    muse.destroy();
+  });
+
+  it('namespaces root secrets per account JID in a shared store and supports legacy default fallback', async () => {
+    const sharedStore = createMemoryMuseKeyStore();
+
+    const fakeA = createFakeHost();
+    fakeA.host.ownLid = () => '10000000000001@lid';
+    const fakeB = createFakeHost();
+    fakeB.host.ownLid = () => '20000000000002@lid';
+
+    const recordA: WasaRootSecretRecord = {
+      botJid: '1000000000000001@bot',
+      entries: [{ id: 'SEC_A', secret: new Uint8Array(32).fill(0x11), epoch: '1', status: 1 }],
+      updatedAtMs: Date.now(),
+    };
+    const recordB: WasaRootSecretRecord = {
+      botJid: '2000000000000002@bot',
+      entries: [{ id: 'SEC_B', secret: new Uint8Array(32).fill(0x22), epoch: '1', status: 1 }],
+      updatedAtMs: Date.now(),
+    };
+
+    const museA = createMuseManager(fakeA.host, { store: sharedStore });
+    const museB = createMuseManager(fakeB.host, { store: sharedStore });
+
+    await fakeA.emitSyncD(recordA);
+    await fakeB.emitSyncD(recordB);
+
+    const gotA = await museA.getRootSecret({ resyncIfMissing: false });
+    const gotB = await museB.getRootSecret({ resyncIfMissing: false });
+    assert.equal(gotA.botJid, recordA.botJid);
+    assert.equal(gotB.botJid, recordB.botJid);
+
+    const legacyStore = createMemoryMuseKeyStore();
+    await legacyStore.set({ 'wasa-root-secret': { default: recordA } });
+    const fakeC = createFakeHost();
+    fakeC.host.ownLid = () => '30000000000003@lid';
+    const museC = createMuseManager(fakeC.host, { store: legacyStore });
+    const migrated = await museC.getRootSecret({ resyncIfMissing: false });
+    assert.equal(migrated.botJid, recordA.botJid);
+
+    museA.destroy();
+    museB.destroy();
+    museC.destroy();
+  });
+
+  it('emits Baileys-style muse.ev events in parallel with legacy events and streams via askStream()', async () => {
+    const fake = createFakeHost();
+    const store = createMemoryMuseKeyStore();
+    await store.set({ 'wasa-root-secret': { default: rootRecord } });
+    const muse = createMuseManager(fake.host, { store });
+
+    const upserts: MuseMessage[] = [];
+    const updates: MuseMessage[] = [];
+    const legacyMessages: string[] = [];
+    const legacyStreams: string[] = [];
+    const agentStatuses: string[] = [];
+    const agentIdentities: number[] = [];
+    const connUpdates: boolean[] = [];
+
+    muse.ev.on('messages.upsert', ({ messages, type }) => {
+      assert.equal(type, 'notify');
+      upserts.push(...messages);
+    });
+    muse.ev.on('messages.update', (msgs) => {
+      updates.push(...msgs);
+    });
+    muse.ev.on('agent.status', (evt) => {
+      agentStatuses.push(evt.activityCode);
+    });
+    muse.ev.on('agent.identity', (evt) => {
+      agentIdentities.push(evt.media.length);
+    });
+    muse.ev.on('connection.update', ({ connected }) => {
+      connUpdates.push(connected);
+    });
+
+    muse.on('message', (msg) => {
+      const mode: MuseEditMode = msg.editMode;
+      assert.ok(mode === 'last' || mode === 'full');
+      legacyMessages.push(msg.text);
+    });
+    muse.on('stream', (msg) => {
+      legacyStreams.push(msg.text);
+    });
+
+    const content: MuseMessageContent = { text: 'direct sendMessage' };
+    const sent = await muse.sendMessage(content);
+    assert.equal(sent.botJid, botJid);
+
+    const streamed: MuseMessage[] = [];
+    const streamTask = (async () => {
+      for await (const chunk of muse.askStream('tell me a story', { timeoutMs: 5_000 })) {
+        streamed.push(chunk);
+      }
+    })();
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const statusProto = proto.Message.encode({
+      protocolMessage: {
+        type: proto.Message.ProtocolMessage.Type.AI_METADATA_OPERATION,
+        aiMetadataOperation: {
+          hatchMetadataSync: {
+            data: Buffer.from(
+              JSON.stringify({
+                version: 1,
+                type: 'event',
+                payload: {
+                  event: 'agent.status',
+                  payload: { activity_code: 'thinking', activity_text: 'Thinking' },
+                },
+              }),
+              'utf8',
+            ),
+          },
+        },
+      },
+    }).finish();
+    await fake.emitMsmsg({
+      stanzaId: 'EV_STATUS',
+      from: botJid,
+      editMode: '',
+      editTargetId: '',
+      encBytes: encryptMsmsgPayload({
+        rootSecret,
+        stanzaId: 'EV_STATUS',
+        senderLidJid: selfLid,
+        botJid,
+        plaintext: statusProto,
+      }),
+    });
+
+    const identityProto = proto.Message.encode({
+      protocolMessage: {
+        type: proto.Message.ProtocolMessage.Type.AI_METADATA_OPERATION,
+        aiMetadataOperation: {
+          hatchMetadataSync: {
+            data: Buffer.from(
+              JSON.stringify({
+                version: 1,
+                type: 'event',
+                payload: {
+                  event: 'identity.updated',
+                  payload: {
+                    avatar: {
+                      secure_image: {
+                        direct_path: '/v/t62/ev_avatar',
+                        media_key_b64: Buffer.alloc(32, 7).toString('base64'),
+                        mime_type: 'image/webp',
+                      },
+                    },
+                  },
+                },
+              }),
+              'utf8',
+            ),
+          },
+        },
+      },
+    }).finish();
+    await fake.emitMsmsg({
+      stanzaId: 'EV_ID',
+      from: botJid,
+      editMode: '',
+      editTargetId: '',
+      encBytes: encryptMsmsgPayload({
+        rootSecret,
+        stanzaId: 'EV_ID',
+        senderLidJid: selfLid,
+        botJid,
+        plaintext: identityProto,
+      }),
+    });
+
+    const emitChunk = async (id: string, editMode: string, text: string): Promise<void> => {
+      const p = proto.Message.encode({
+        richResponseMessage: {
+          unifiedResponse: {
+            data: Buffer.from(
+              JSON.stringify({
+                response_id: 'resp-ev-1',
+                sections: [{ view_model: { primitive: { text } } }],
+              }),
+              'utf8',
+            ),
+          },
+        },
+      }).finish();
+      await fake.emitMsmsg({
+        stanzaId: id,
+        from: botJid,
+        editMode,
+        editTargetId: 'EV_C1',
+        encBytes: encryptMsmsgPayload({
+          rootSecret,
+          stanzaId: id,
+          senderLidJid: selfLid,
+          botJid,
+          plaintext: p,
+        }),
+      });
+    };
+
+    await emitChunk('EV_C1', 'first', 'Once');
+    await emitChunk('EV_C2', 'inner', 'Once upon');
+    await emitChunk('EV_C3', 'last', 'Once upon a time.');
+
+    await streamTask;
+
+    fake.emitConnection(true);
+    fake.emitConnection(false);
+
+    assert.deepEqual(
+      streamed.map((m) => [m.status, m.text, m.key.fromMe]),
+      [
+        ['streaming', 'Once', false],
+        ['streaming', 'Once upon', false],
+        ['final', 'Once upon a time.', false],
+      ],
+    );
+    assert.deepEqual(
+      updates.map((m) => m.text),
+      legacyStreams,
+    );
+    assert.deepEqual(
+      upserts.map((m) => m.text),
+      legacyMessages,
+    );
+    assert.deepEqual(agentStatuses, ['thinking']);
+    assert.deepEqual(agentIdentities, [1]);
+    assert.deepEqual(connUpdates, [true, false]);
+
+    muse.destroy();
   });
 });

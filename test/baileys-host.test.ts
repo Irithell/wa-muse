@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { describe, it } from 'node:test';
-import { DEF_TAG_PREFIX, proto, type BinaryNode, type WASocket } from 'baileys';
+import { ALL_WA_PATCH_NAMES, DEF_TAG_PREFIX, proto, type BinaryNode, type WASocket } from 'baileys';
 import { createBaileysMuseHost } from '../src/baileys-host.js';
 
 function createMockSocket() {
@@ -9,6 +9,7 @@ function createMockSocket() {
   const evEmitter = new EventEmitter();
   const sentNodes: BinaryNode[] = [];
   const queriedNodes: BinaryNode[] = [];
+  const keyUpdates: Array<Record<string, unknown>> = [];
   let sessionExists = false;
 
   const sock = {
@@ -17,6 +18,11 @@ function createMockSocket() {
         me: {
           id: '5511999999999:12@s.whatsapp.net',
           lid: '10000000000001:12@lid',
+        },
+      },
+      keys: {
+        set: async (data: Record<string, unknown>) => {
+          keyUpdates.push(data);
         },
       },
     },
@@ -47,6 +53,7 @@ function createMockSocket() {
     evEmitter,
     sentNodes,
     queriedNodes,
+    keyUpdates,
     setSessionExists: (value: boolean) => {
       sessionExists = value;
     },
@@ -140,5 +147,92 @@ describe('baileys-host', () => {
 
     dispose();
     assert.equal(proto.SyncActionData.decode, originalDecode);
+  });
+
+  it('delivers SyncD field 89 only to the host currently running resyncAppState', async () => {
+    const mockA = createMockSocket();
+    const mockB = createMockSocket();
+
+    const sampleSecret = new Uint8Array(32).fill(0x5a);
+    const botJid = '1000000000000001@bot';
+    const indexJson = JSON.stringify(['wasa_root_secret', botJid]);
+    const encodeVarint = (v: number): number[] => {
+      const out: number[] = [];
+      let val = v >>> 0;
+      while (val >= 0x80) {
+        out.push((val & 0x7f) | 0x80);
+        val >>>= 7;
+      }
+      out.push(val);
+      return out;
+    };
+    const encodeField = (fieldNum: number, wireType: number, payload: Uint8Array): Uint8Array => {
+      const tag = encodeVarint((fieldNum << 3) | wireType);
+      if (wireType === 2) {
+        const len = encodeVarint(payload.length);
+        return Uint8Array.from([...tag, ...len, ...payload]);
+      }
+      return Uint8Array.from([...tag, ...payload]);
+    };
+    const entryBytes = Buffer.concat([
+      encodeField(1, 2, Buffer.from('SECRET_ID_WIN', 'utf8')),
+      encodeField(2, 2, sampleSecret),
+      encodeField(3, 0, Uint8Array.from([1])),
+    ]);
+    const rootSecretAction = encodeField(1, 2, entryBytes);
+    const syncActionValue = encodeField(89, 2, rootSecretAction);
+    const syncActionData = Buffer.concat([
+      encodeField(1, 2, Buffer.from(indexJson, 'utf8')),
+      encodeField(2, 2, syncActionValue),
+    ]);
+
+    mockA.sock.resyncAppState = async () => {
+      proto.SyncActionData.decode(syncActionData);
+    };
+
+    const hostA = createBaileysMuseHost(mockA.sock);
+    const hostB = createBaileysMuseHost(mockB.sock);
+
+    const receivedA: string[] = [];
+    const receivedB: string[] = [];
+    const ignoredB: string[] = [];
+
+    const disposeA = hostA.onSyncDRootSecret((rec) => {
+      receivedA.push(rec.botJid);
+    });
+    const disposeB = hostB.onSyncDRootSecret(
+      (rec) => {
+        receivedB.push(rec.botJid);
+      },
+      (rec) => {
+        ignoredB.push(rec.botJid);
+      },
+    );
+
+    try {
+      await hostA.resyncAppState(true);
+      assert.deepEqual(receivedA, [botJid]);
+      assert.deepEqual(receivedB, []);
+      assert.deepEqual(ignoredB, [botJid]);
+    } finally {
+      disposeA();
+      disposeB();
+    }
+  });
+
+  it('resets app-state-sync-version for WASA collections only when resyncAppState(true) is forced', async () => {
+    const mock = createMockSocket();
+    const host = createBaileysMuseHost(mock.sock);
+
+    await host.resyncAppState(false);
+    assert.equal(mock.keyUpdates.length, 0);
+
+    await host.resyncAppState(true);
+    assert.equal(mock.keyUpdates.length, 1);
+    assert.deepEqual(mock.keyUpdates[0], {
+      'app-state-sync-version': Object.fromEntries(
+        ALL_WA_PATCH_NAMES.map((name) => [name, null]),
+      ),
+    });
   });
 });

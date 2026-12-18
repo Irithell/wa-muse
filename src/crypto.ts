@@ -77,11 +77,22 @@ function stripValidPkcs7Padding(buf: Uint8Array): Uint8Array {
   return buf.subarray(0, buf.length - padLen);
 }
 
-/** Picks the active (`status === 1`) 32-byte WASA root secret entry, or falls back to the first valid 32-byte entry. */
-export function selectActiveRootSecret(record: WasaRootSecretRecord): WasaRootSecretEntry | null {
+export interface SelectRootSecretOptions {
+  /** When `true`, refuses to fall back to an inactive (`status !== 1`) 32-byte entry. */
+  strict?: boolean;
+}
+
+/** Picks the active (`status === 1`) 32-byte WASA root secret entry, or falls back to the first valid 32-byte entry unless `strict: true`. */
+export function selectActiveRootSecret(
+  record: WasaRootSecretRecord,
+  options: SelectRootSecretOptions = {},
+): WasaRootSecretEntry | null {
   const validEntries = record.entries.filter((entry) => entry.secret.length === ROOT_SECRET_LENGTH);
   const active = validEntries.find((entry) => entry.status === 1);
-  return active ?? validEntries[0] ?? null;
+  if (active) {
+    return active;
+  }
+  return options.strict ? null : (validEntries[0] ?? null);
 }
 
 /**
@@ -162,7 +173,11 @@ export function decryptWasaMessage(params: WasaDecryptParams): Uint8Array {
   return new Uint8Array(plaintext);
 }
 
-/** Encrypts a serialized `proto.Message` into an `<enc v="2" type="msmsg">` `MessageSecretMessage` payload (bot -> user). */
+/**
+ * Encrypts a serialized `proto.Message` into an `<enc v="2" type="msmsg">` `MessageSecretMessage` payload (bot -> user).
+ * @internal Intended for test harnesses simulating bot-to-user `msmsg` stanzas.
+ * @deprecated Internal test helper; not used by outbound client-to-bot WASA messages.
+ */
 export function encryptMsmsgPayload(params: MsmsgEncryptParams): Uint8Array {
   const key = deriveWasaMessageKey(
     params.rootSecret,
@@ -187,7 +202,10 @@ export function encryptMsmsgPayload(params: MsmsgEncryptParams): Uint8Array {
   }).finish();
 }
 
-/** Decrypts an incoming `<enc v="2" type="msmsg">` `MessageSecretMessage` payload and strips WhatsApp padding. */
+/**
+ * Decrypts an incoming `<enc v="2" type="msmsg">` `MessageSecretMessage` payload.
+ * Preserves unpadded raw protobuf payloads (observed in live Muse responses) while stripping valid 1..16-byte PKCS#7 padding when present.
+ */
 export function decryptMsmsgPayload(params: MsmsgDecryptParams): MsmsgDecryptResult | null {
   assertRootSecretLength(params.rootSecret);
 

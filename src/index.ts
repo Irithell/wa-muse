@@ -25,7 +25,9 @@ export {
   executeWwwGraphql,
   fetchCanonicalAccessToken,
   fetchHatchLinkedStatus,
+  invalidateCanonicalToken,
   MUSE_GRAPHQL_DOC_IDS,
+  type CanonicalTokenOptions,
   type HatchLinkedStatus,
   type MuseGraphqlDocIds,
   type WwwGraphqlOptions,
@@ -36,9 +38,17 @@ export {
   createMuseManager,
   MuseManager,
   type MuseAskOptions,
+  type MuseDebugEvent,
+  type MuseDropReason,
+  type MuseEditMode,
+  type MuseEvEvents,
+  type MuseEventEmitter,
   type MuseIncomingMessage,
   type MuseManagerEvents,
   type MuseManagerOptions,
+  type MuseMessage,
+  type MuseMessageContent,
+  type MuseMessageKey,
   type MuseRootSecretOptions,
   type MuseSendTextOptions,
   type MuseSentMessage,
@@ -46,7 +56,11 @@ export {
 
 export {
   downloadMuseMedia,
+  downloadMuseMediaStream,
+  downloadMuseMediaToFile,
+  type DownloadMuseMediaFileResult,
   type DownloadMuseMediaOptions,
+  type DownloadMuseMediaStreamOptions,
 } from './media.js';
 
 export {
@@ -60,6 +74,7 @@ export {
   type MsmsgDecryptParams,
   type MsmsgDecryptResult,
   type MsmsgEncryptParams,
+  type SelectRootSecretOptions,
   type WasaCiphertext,
   type WasaDecryptParams,
   type WasaEncryptParams,
@@ -80,6 +95,8 @@ export {
   type MuseGenericControlEvent,
   type MuseIdentityEvent,
   type MuseMediaDescriptor,
+  type MuseMediaKind,
+  type MuseMediaOrigin,
   type MuseRichResponse,
   type MuseUnknownControlEvent,
 } from './wire.js';

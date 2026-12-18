@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import type { Readable } from 'node:stream';
 import {
   ALL_WA_PATCH_NAMES,
   type BinaryNode,
@@ -99,6 +100,7 @@ function toIncomingMsmsgStanza(node: BinaryNode): IncomingMsmsgStanza | null {
 
 export function createBaileysMuseHost(sock: WASocket): MuseHost {
   const { authState, signalRepository, ws } = sock;
+  let activeResyncCount = 0;
 
   return {
     ownLid(): string | undefined {
@@ -238,11 +240,24 @@ export function createBaileysMuseHost(sock: WASocket): MuseHost {
     },
 
     async resyncAppState(force = true): Promise<void> {
-      await sock.resyncAppState(ALL_WA_PATCH_NAMES, force);
+      activeResyncCount += 1;
+      try {
+        if (force && authState.keys?.set) {
+          const resetVersions = Object.fromEntries(
+            ALL_WA_PATCH_NAMES.map((name) => [name, null]),
+          );
+          await authState.keys.set({
+            'app-state-sync-version': resetVersions,
+          });
+        }
+        await sock.resyncAppState(ALL_WA_PATCH_NAMES, force);
+      } finally {
+        activeResyncCount -= 1;
+      }
     },
 
-    async downloadMms(request: MmsDownloadRequest): Promise<Uint8Array> {
-      const stream = await downloadContentFromMessage(
+    async downloadMmsStream(request: MmsDownloadRequest): Promise<Readable> {
+      return downloadContentFromMessage(
         {
           directPath: request.directPath,
           mediaKey: Buffer.from(request.mediaKey),
@@ -250,7 +265,10 @@ export function createBaileysMuseHost(sock: WASocket): MuseHost {
         },
         request.mediaType,
       );
+    },
 
+    async downloadMms(request: MmsDownloadRequest): Promise<Uint8Array> {
+      const stream = await this.downloadMmsStream(request);
       const chunks: Buffer[] = [];
       for await (const chunk of stream) {
         chunks.push(Buffer.from(chunk));
@@ -278,11 +296,21 @@ export function createBaileysMuseHost(sock: WASocket): MuseHost {
       };
     },
 
-    onSyncDRootSecret(handler: SyncDRootSecretHandler): () => void {
+    onSyncDRootSecret(
+      handler: SyncDRootSecretHandler,
+      onIgnored?: (record: WasaRootSecretRecord) => void,
+    ): () => void {
       installSyncDInterceptor();
-      syncDHandlers.add(handler);
+      const gatedHandler: SyncDRootSecretHandler = (record) => {
+        if (activeResyncCount <= 0) {
+          onIgnored?.(record);
+          return;
+        }
+        return handler(record);
+      };
+      syncDHandlers.add(gatedHandler);
       return () => {
-        syncDHandlers.delete(handler);
+        syncDHandlers.delete(gatedHandler);
         uninstallSyncDInterceptorIfIdle();
       };
     },

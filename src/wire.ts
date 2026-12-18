@@ -1,7 +1,15 @@
+import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { MEDIA_HKDF_KEY_MAPPING, proto, type MediaType } from 'baileys';
 
+export type MuseMediaKind = 'generated' | 'attachment' | 'avatar' | 'unknown';
+export type MuseMediaOrigin = 'file_metadata' | 'identity' | 'scan';
+
 export interface MuseMediaDescriptor {
+  /** Deterministic identifier: hex(fileSha256) when present, otherwise SHA-256 hex of directPath. */
+  id: string;
+  kind: MuseMediaKind;
+  origin: MuseMediaOrigin;
   directPath: string;
   /** 32-byte MMS media key decoded from `media_key_b64` / `media_key`. */
   mediaKey: Uint8Array;
@@ -115,35 +123,34 @@ function decodeOptionalBase64(value: unknown): Uint8Array | undefined {
   return new Uint8Array(Buffer.from(value, 'base64'));
 }
 
-function collectEmbeddedMedia(
-  value: unknown,
-  out: MuseMediaDescriptor[],
-  parentMeta?: { filename?: string; fileLength?: number; mimeType?: string },
-): void {
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      try {
-        collectEmbeddedMedia(JSON.parse(trimmed), out, parentMeta);
-      } catch {
-        return;
-      }
+function computeMediaId(directPath: string, fileSha256?: Uint8Array): string {
+  if (fileSha256 && fileSha256.length > 0) {
+    return Buffer.from(fileSha256).toString('hex');
+  }
+  return crypto.createHash('sha256').update(directPath, 'utf8').digest('hex');
+}
+
+function deduplicateMedia(items: MuseMediaDescriptor[]): MuseMediaDescriptor[] {
+  const seen = new Set<string>();
+  const unique: MuseMediaDescriptor[] = [];
+  for (const item of items) {
+    if (seen.has(item.id)) {
+      continue;
     }
-    return;
+    seen.add(item.id);
+    unique.push(item);
   }
+  return unique;
+}
 
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      collectEmbeddedMedia(item, out, parentMeta);
-    }
-    return;
-  }
-
-  if (value === null || typeof value !== 'object') {
-    return;
-  }
-
-  const rec = value as Record<string, unknown>;
+function buildMediaDescriptor(
+  rec: Record<string, unknown>,
+  options: {
+    kind: MuseMediaKind;
+    origin: MuseMediaOrigin;
+    fallbackMeta?: { filename?: string; fileLength?: number; mimeType?: string };
+  },
+): MuseMediaDescriptor | null {
   const directPath =
     typeof rec.direct_path === 'string'
       ? rec.direct_path
@@ -159,56 +166,155 @@ function collectEmbeddedMedia(
           ? rec.mediaKey
           : null;
 
-  const currentMeta = {
-    filename: typeof rec.filename === 'string' ? rec.filename : parentMeta?.filename,
-    fileLength:
-      typeof rec.file_length === 'number'
-        ? rec.file_length
-        : typeof rec.size_bytes === 'number'
-          ? rec.size_bytes
-          : parentMeta?.fileLength,
-    mimeType:
-      typeof rec.mime_type === 'string'
-        ? rec.mime_type
-        : typeof rec.mimeType === 'string'
-          ? rec.mimeType
-          : parentMeta?.mimeType,
+  if (!directPath || !mediaKeyBase64) {
+    return null;
+  }
+
+  const mediaKey = new Uint8Array(Buffer.from(mediaKeyBase64, 'base64'));
+  const ownMimeType =
+    typeof rec.mime_type === 'string'
+      ? rec.mime_type
+      : typeof rec.mimeType === 'string'
+        ? rec.mimeType
+        : undefined;
+  const mimeType = ownMimeType ?? options.fallbackMeta?.mimeType ?? 'application/octet-stream';
+  const explicitType = typeof rec.media_type === 'string' ? rec.media_type : undefined;
+  const rawUrl = typeof rec.url === 'string' ? rec.url : undefined;
+  const validUrl = rawUrl && isWhatsAppMediaUrl(rawUrl) ? rawUrl : undefined;
+  const fileSha256 = decodeOptionalBase64(rec.file_sha256_b64 ?? rec.file_sha256);
+  const fileEncSha256 = decodeOptionalBase64(rec.file_enc_sha256_b64 ?? rec.file_enc_sha256);
+  const fileLength =
+    typeof rec.file_length === 'number'
+      ? rec.file_length
+      : typeof rec.size_bytes === 'number'
+        ? rec.size_bytes
+        : options.fallbackMeta?.fileLength;
+  const filename =
+    typeof rec.filename === 'string' ? rec.filename : options.fallbackMeta?.filename;
+
+  return {
+    id: computeMediaId(directPath, fileSha256),
+    kind: options.kind,
+    origin: options.origin,
+    directPath,
+    mediaKey,
+    mimeType,
+    mediaType: resolveMediaType(mimeType, explicitType),
+    fileSha256,
+    fileEncSha256,
+    fileLength,
+    mediaKeyTimestampMs:
+      typeof rec.media_key_timestamp_ms === 'number' ? rec.media_key_timestamp_ms : undefined,
+    width: typeof rec.width === 'number' ? rec.width : undefined,
+    height: typeof rec.height === 'number' ? rec.height : undefined,
+    filename,
+    url: validUrl,
   };
+}
 
-  if (directPath && mediaKeyBase64) {
-    const mediaKey = new Uint8Array(Buffer.from(mediaKeyBase64, 'base64'));
-    const mimeType = currentMeta.mimeType ?? 'application/octet-stream';
-    const explicitType = typeof rec.media_type === 'string' ? rec.media_type : undefined;
-    const rawUrl = typeof rec.url === 'string' ? rec.url : undefined;
-    const validUrl = rawUrl && isWhatsAppMediaUrl(rawUrl) ? rawUrl : undefined;
+function collectEmbeddedMedia(
+  value: unknown,
+  out: MuseMediaDescriptor[],
+  options: { kind: MuseMediaKind; origin: MuseMediaOrigin },
+): void {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        collectEmbeddedMedia(JSON.parse(trimmed), out, options);
+      } catch {
+        return;
+      }
+    }
+    return;
+  }
 
-    out.push({
-      directPath,
-      mediaKey,
-      mimeType,
-      mediaType: resolveMediaType(mimeType, explicitType),
-      fileSha256: decodeOptionalBase64(rec.file_sha256_b64 ?? rec.file_sha256),
-      fileEncSha256: decodeOptionalBase64(rec.file_enc_sha256_b64 ?? rec.file_enc_sha256),
-      fileLength: currentMeta.fileLength,
-      mediaKeyTimestampMs:
-        typeof rec.media_key_timestamp_ms === 'number' ? rec.media_key_timestamp_ms : undefined,
-      width: typeof rec.width === 'number' ? rec.width : undefined,
-      height: typeof rec.height === 'number' ? rec.height : undefined,
-      filename: currentMeta.filename,
-      url: validUrl,
-    });
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectEmbeddedMedia(item, out, options);
+    }
+    return;
+  }
+
+  if (value === null || typeof value !== 'object') {
+    return;
+  }
+
+  const rec = value as Record<string, unknown>;
+  const descriptor = buildMediaDescriptor(rec, {
+    kind: options.kind,
+    origin: options.origin,
+  });
+  if (descriptor) {
+    out.push(descriptor);
   }
 
   for (const child of Object.values(rec)) {
-    collectEmbeddedMedia(child, out, currentMeta);
+    collectEmbeddedMedia(child, out, options);
   }
 }
 
-/** Recursively extracts embedded MMS media descriptors (`direct_path` + `media_key_b64`) including inside stringified JSON envelopes. */
-export function extractEmbeddedMedia(value: unknown): MuseMediaDescriptor[] {
+function extractFileMetadataMedia(envelope: Record<string, unknown> | null): MuseMediaDescriptor[] {
+  if (!envelope) {
+    return [];
+  }
+  const fileMetadata = envelope.file_metadata;
+  if (fileMetadata === null || typeof fileMetadata !== 'object' || Array.isArray(fileMetadata)) {
+    return [];
+  }
+
   const results: MuseMediaDescriptor[] = [];
-  collectEmbeddedMedia(value, results);
-  return results;
+  for (const entry of Object.values(fileMetadata as Record<string, unknown>)) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      continue;
+    }
+    const entryRec = entry as Record<string, unknown>;
+    const fallbackMeta = {
+      filename: typeof entryRec.filename === 'string' ? entryRec.filename : undefined,
+      fileLength:
+        typeof entryRec.file_length === 'number'
+          ? entryRec.file_length
+          : typeof entryRec.size_bytes === 'number'
+            ? entryRec.size_bytes
+            : undefined,
+      mimeType:
+        typeof entryRec.mime_type === 'string'
+          ? entryRec.mime_type
+          : typeof entryRec.mimeType === 'string'
+            ? entryRec.mimeType
+            : undefined,
+    };
+
+    const encrypted = entryRec.encrypted_media;
+    const target =
+      encrypted !== null && typeof encrypted === 'object' && !Array.isArray(encrypted)
+        ? (encrypted as Record<string, unknown>)
+        : entryRec;
+
+    const descriptor = buildMediaDescriptor(target, {
+      kind: 'generated',
+      origin: 'file_metadata',
+      fallbackMeta,
+    });
+    if (descriptor) {
+      results.push(descriptor);
+    }
+  }
+
+  return deduplicateMedia(results);
+}
+
+/** Recursively extracts embedded MMS media descriptors (`direct_path` + `media_key_b64`) including inside stringified JSON envelopes. */
+export function extractEmbeddedMedia(
+  value: unknown,
+  options: { kind?: MuseMediaKind; origin?: MuseMediaOrigin } = {},
+): MuseMediaDescriptor[] {
+  const results: MuseMediaDescriptor[] = [];
+  collectEmbeddedMedia(value, results, {
+    kind: options.kind ?? 'unknown',
+    origin: options.origin ?? 'scan',
+  });
+  return deduplicateMedia(results);
 }
 
 /** Redacts secret fields (`media_key*`, `secret`, `token`, `signature`) recursively for safe logging. */
@@ -347,7 +453,11 @@ export function parseRichResponseMessage(message: proto.IMessage): MuseRichRespo
       ? streamRow.display_text
       : sections.join('\n\n');
 
-  const media = extractEmbeddedMedia(raw);
+  const fileMetadataMedia = extractFileMetadataMedia(envelope);
+  const media =
+    fileMetadataMedia.length > 0
+      ? fileMetadataMedia
+      : extractEmbeddedMedia(raw, { kind: 'unknown', origin: 'scan' });
 
   return {
     responseId: raw.response_id,
@@ -440,7 +550,7 @@ export function parseControlEventMessage(message: proto.IMessage): MuseControlEv
     if (eventName === 'identity.updated' && inner) {
       return {
         kind: 'identity.updated',
-        media: extractEmbeddedMedia(inner),
+        media: extractEmbeddedMedia(inner, { kind: 'avatar', origin: 'identity' }),
         raw: inner,
       };
     }
