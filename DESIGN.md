@@ -19,6 +19,7 @@ All protocol logic (`crypto.ts`, `syncd.ts`, `wire.ts`, `graphql.ts`, `media.ts`
 | `watchAck(stanzaId, timeoutMs)` | `ws.on('TAG:' + stanzaId)` + `connection.update` cleanup + `DOMException('TimeoutError')` |
 | `resyncAppState(force)` | resets `app-state-sync-version` for `ALL_WA_PATCH_NAMES` when `force = true` (forcing full snapshot download on already-synced sessions), then calls `sock.resyncAppState(ALL_WA_PATCH_NAMES, force)` while tracking the host's active resync window |
 | `downloadMmsStream(request)` / `downloadMms(request)` | `downloadContentFromMessage` |
+| `uploadMms(request)` | `encryptedStream` + `sock.waUploadToServer` (cleans up temp encrypted file in `finally`) |
 | `onMsmsg` / `onReceipt` | `ws.on('CB:message')` / `ws.on('CB:receipt')` filtered to `@bot`, returning disposers |
 | `onSyncDRootSecret` | ref-counted observer on `proto.SyncActionData.decode` extracting `SyncActionValue` field `89`, gated by the host's `resyncAppState` window |
 
@@ -29,7 +30,7 @@ All protocol logic (`crypto.ts`, `syncd.ts`, `wire.ts`, `graphql.ts`, `media.ts`
   1. `botMessageKey = HKDF-SHA256(rootSecret, "Bot Message", 32)`
   2. `messageKey = HKDF-SHA256(botMessageKey, stanzaId + senderLidJid + botJid, 32)`
   3. Outbound AAD: `UTF8(stanzaId) || 0x00 || UTF8(senderLidJid)`; Inbound `msmsg` AAD: `UTF8(stanzaId) || 0x00 || UTF8(botJid)`.
-- **Outbound (`Companion -> @bot`):** The inner `proto.Message` (`conversation` + `botMetadata.{timezone,capabilityMetadata}`) is encrypted with AES-256-GCM into `proto.Message.secretEncryptedMessage`, then Signal-encrypted for `<botJid>` (with `<device-identity>` attached on `pkmsg`). Simultaneously, a plaintext `deviceSentMessage` is Signal-encrypted for the user's own primary device so the official client renders the sent message cleanly without a compatibility tombstone.
+- **Outbound (`Companion -> @bot`):** The inner `proto.Message` (`conversation`, `imageMessage`, `documentMessage`, `audioMessage`, or `videoMessage` + `botMetadata.{timezone,capabilityMetadata}`) is encrypted with AES-256-GCM into `proto.Message.secretEncryptedMessage`, then Signal-encrypted for `<botJid>` (with `<device-identity>` attached on `pkmsg`, `type="media"` and `<enc mediatype="...">` for media stanzas). Simultaneously, a plaintext `deviceSentMessage` containing the inner message without `secretEncryptedMessage` is Signal-encrypted for the user's own primary device so the official client renders the sent message cleanly without a compatibility tombstone.
 - **Inbound (`@bot -> Companion`):** Arrives in `<enc v="2" type="msmsg">` carrying a `proto.MessageSecretMessage` (`version = 2`, 12-byte IV, AES-256-GCM ciphertext + 16-byte tag).
   - **Padding behavior (live-verified):** Live Muse `msmsg` payloads are unpadded raw protobufs (e.g., trailing ASCII `'4'` = `0x34`). Baileys' `unpadRandomMax16` blindly strips `buf[buf.length - 1]` bytes and corrupts live Muse replies; `decryptMsmsgPayload` therefore keeps `stripValidPkcs7Padding`, which strips valid 1..16-byte PKCS#7 padding when present and preserves unpadded protobufs.
   - `protocolMessage.aiMetadataOperation.hatchMetadataSync.data` -> Hatch JSON control/telemetry events (`agent.status`, `identity.updated`, `channel.bootstrap`, `hitl.approval_record`, etc.).
@@ -51,9 +52,8 @@ All protocol logic (`crypto.ts`, `syncd.ts`, `wire.ts`, `graphql.ts`, `media.ts`
 
 `downloadMuseMediaStream`, `downloadMuseMedia`, and `downloadMuseMediaToFile` delegate to `host.downloadMmsStream` (`downloadContentFromMessage`), enforce `maxBytes` both before downloading (via `descriptor.fileLength`) and during streaming (actual received byte count), compute SHA-256 incrementally, honor `AbortSignal`, and unlink partial files on any failure.
 
-### Known boundaries (deferred to Phase 2)
+### Known boundaries (deferred to Phase 2+)
 
 - Control/Data Plane VM tunnel (`HatchGenAbraAccessTokenMutation` -> `hatch-api.meta.ai/hatch/fetch_vms` -> `/v1/noise` for retroactive `/api/chats/list` and `/fs/*` workspace access).
-- Client-initiated WASA RPCs (`channel.bootstrap` over `hatchMetadataSync`).
-- Outbound media upload (`imageMessage`/`documentMessage` wrapped in `SecretEncryptedMessage`).
+- Client-initiated WASA RPCs (`channel.bootstrap`, `hitl.approval.decide`, `hitl.payment.select` over `hatchMetadataSync`).
 - Upstream Baileys hook proposal for unknown SyncD `SyncActionValue` fields and `msmsg` bot message handlers.

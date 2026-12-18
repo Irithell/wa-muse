@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Outbound media support in `sendMessage()`, `ask()`, and `askStream()` for `image`, `document`, `audio` (including `ptt`), and `video` payloads via `MuseHost.uploadMms()`, wrapped in WASA `SecretEncryptedMessage` for `@bot` and plaintext `deviceSentMessage` for own primary device.
+- Outbound media pre-upload validations (`validateOutboundMedia`, `validateMmsUploadResult`, `DEFAULT_MAX_OUTBOUND_MEDIA_BYTES`) rejecting empty payloads, oversized files, blocked executable MIME types, and invalid MMS upload metadata.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
