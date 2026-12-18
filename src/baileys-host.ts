@@ -243,11 +243,11 @@ export function createBaileysMuseHost(sock: WASocket): MuseHost {
       activeResyncCount += 1;
       try {
         if (force && authState.keys?.set) {
+          const resetVersions = Object.fromEntries(
+            ALL_WA_PATCH_NAMES.map((name) => [name, null]),
+          );
           await authState.keys.set({
-            'app-state-sync-version': {
-              critical_unblock_low: null,
-              regular_low: null,
-            },
+            'app-state-sync-version': resetVersions,
           });
         }
         await sock.resyncAppState(ALL_WA_PATCH_NAMES, force);

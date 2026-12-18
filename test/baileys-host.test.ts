@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { describe, it } from 'node:test';
-import { DEF_TAG_PREFIX, proto, type BinaryNode, type WASocket } from 'baileys';
+import { ALL_WA_PATCH_NAMES, DEF_TAG_PREFIX, proto, type BinaryNode, type WASocket } from 'baileys';
 import { createBaileysMuseHost } from '../src/baileys-host.js';
 
 function createMockSocket() {
@@ -230,10 +230,9 @@ describe('baileys-host', () => {
     await host.resyncAppState(true);
     assert.equal(mock.keyUpdates.length, 1);
     assert.deepEqual(mock.keyUpdates[0], {
-      'app-state-sync-version': {
-        critical_unblock_low: null,
-        regular_low: null,
-      },
+      'app-state-sync-version': Object.fromEntries(
+        ALL_WA_PATCH_NAMES.map((name) => [name, null]),
+      ),
     });
   });
 });
