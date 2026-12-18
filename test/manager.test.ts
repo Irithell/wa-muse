@@ -874,11 +874,23 @@ describe('manager', () => {
       seconds: 5,
     });
 
+    await muse.sendMessage({
+      sticker: new Uint8Array([0x52, 0x49, 0x46, 0x46]),
+      isAnimated: false,
+      width: 512,
+      height: 512,
+    });
+
+    await muse.sendMessage({
+      ptv: new Uint8Array([0x00, 0x00, 0x00, 0x20]),
+      seconds: 4,
+    });
+
     assert.deepEqual(
       fake.uploadCalls.map((u) => u.mediaType),
-      ['image', 'document', 'ptt', 'video'],
+      ['image', 'document', 'ptt', 'video', 'sticker', 'ptv'],
     );
-    assert.equal(fake.sentNodes.length, 4);
+    assert.equal(fake.sentNodes.length, 6);
     for (const node of fake.sentNodes) {
       assert.equal(node.attrs.type, 'media');
     }
@@ -1095,6 +1107,95 @@ describe('manager', () => {
 
     assert.deepEqual(hitlIds, ['apr-99']);
     assert.deepEqual(notifTitles, ['Heads up']);
+
+    muse.destroy();
+  });
+
+  it('ignores delta.presentation as terminal in ask() and askStream() while emitting all messages', async () => {
+    const fake = createFakeHost();
+    const store = createMemoryMuseKeyStore();
+    await store.set({ 'wasa-root-secret': { default: rootRecord } });
+    const muse = createMuseManager(fake.host, { store });
+
+    const emitRich = async (
+      stanzaId: string,
+      eventName: string,
+      displayText: string,
+    ): Promise<void> => {
+      const unified = {
+        response_id: `resp-${stanzaId}`,
+        sections: [{ view_model: { primitive: { text: displayText } } }],
+        passthrough_payload: {
+          jarvis_envelope: JSON.stringify({
+            stream_event_row: {
+              event_name: eventName,
+              display_text: displayText,
+              payload:
+                eventName === 'delta.presentation'
+                  ? { kind: 'shopping_results', data: { products: [] } }
+                  : undefined,
+            },
+          }),
+        },
+      };
+      const plaintext = proto.Message.encode({
+        richResponseMessage: {
+          unifiedResponse: {
+            data: Buffer.from(JSON.stringify(unified), 'utf8'),
+          },
+        },
+      }).finish();
+      const encBytes = encryptMsmsgPayload({
+        rootSecret,
+        stanzaId,
+        botJid,
+        senderLidJid: selfLid,
+        plaintext,
+      });
+      await fake.emitMsmsg({
+        stanzaId,
+        from: botJid,
+        editMode: 'full',
+        editTargetId: '',
+        encBytes,
+      });
+    };
+
+    const emittedEvents: string[] = [];
+    muse.on('message', (msg) => {
+      emittedEvents.push(`${msg.eventName}:${msg.text}`);
+    });
+
+    const askPromise = muse.ask('Find phones', { timeoutMs: 5_000 });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    await emitRich('SHOP_CARD_1', 'delta.presentation', 'Product cards');
+    await emitRich('SHOP_TEXT_1', 'message.assistant', 'Here are the top 3 phones.');
+
+    const reply = await askPromise;
+    assert.equal(reply.eventName, 'message.assistant');
+    assert.equal(reply.text, 'Here are the top 3 phones.');
+    assert.deepEqual(emittedEvents, [
+      'delta.presentation:Product cards',
+      'message.assistant:Here are the top 3 phones.',
+    ]);
+
+    const streamChunks: Array<{ status: string; text: string }> = [];
+    const streamTask = (async () => {
+      for await (const chunk of muse.askStream('Find laptops', { timeoutMs: 5_000 })) {
+        streamChunks.push({ status: chunk.status, text: chunk.text });
+      }
+    })();
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    await emitRich('LAPTOP_CARD_1', 'delta.presentation', 'Laptop cards');
+    await emitRich('LAPTOP_TEXT_1', 'message.assistant', 'Here are the best laptops.');
+    await streamTask;
+
+    assert.deepEqual(streamChunks, [
+      { status: 'streaming', text: 'Laptop cards' },
+      { status: 'final', text: 'Here are the best laptops.' },
+    ]);
 
     muse.destroy();
   });

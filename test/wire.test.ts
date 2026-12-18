@@ -350,9 +350,60 @@ describe('wire', () => {
         },
       }),
     );
-    assert.ok(activityEvt && activityEvt.kind === 'event');
-    assert.equal(activityEvt.eventName, 'activity.updated');
+    assert.ok(activityEvt && activityEvt.kind === 'activity.updated');
     assert.deepEqual(activityEvt.payload, { state: 'running' });
+
+    const browserEvt = parseControlEventPayload(
+      wrap({
+        version: 1,
+        type: 'event',
+        payload: { event: 'browser_task.presentation', payload: { task_id: 'bt-1' } },
+      }),
+    );
+    assert.ok(browserEvt && browserEvt.kind === 'browser_task.presentation');
+    assert.equal(browserEvt.payload.task_id, 'bt-1');
+
+    const ideasEvt = parseControlEventPayload(
+      wrap({
+        version: 1,
+        type: 'event',
+        payload: { event: 'ideas.snapshot', payload: { cards: [] } },
+      }),
+    );
+    assert.ok(ideasEvt && ideasEvt.kind === 'ideas.snapshot');
+
+    const allVariantsIdentity = parseControlEventPayload(
+      wrap({
+        version: 1,
+        type: 'event',
+        payload: {
+          event: 'identity.updated',
+          payload: {
+            name: 'Muse Full',
+            avatar: {
+              secure_image: {
+                direct_path: '/v/t62/s',
+                media_key_b64: sampleMediaKeyB64,
+                mime_type: 'image/webp',
+                sidecar_b64: 'U0lERUNBUg==',
+              },
+              secure_video_variants: [
+                { variant: 'connecting', media: { direct_path: '/v/t62/v1', media_key_b64: sampleMediaKeyB64, mime_type: 'video/mp4' } },
+                { variant: 'milestone_level_up', media: { direct_path: '/v/t62/v2', media_key_b64: sampleMediaKeyB64, mime_type: 'video/mp4' } },
+                { variant: 'waiting_for_subagents', media: { direct_path: '/v/t62/v3', media_key_b64: sampleMediaKeyB64, mime_type: 'video/mp4' } },
+              ],
+            },
+          },
+        },
+      }),
+    );
+    assert.ok(allVariantsIdentity && allVariantsIdentity.kind === 'identity.updated');
+    assert.equal(allVariantsIdentity.avatarStatic?.sidecarBase64, 'U0lERUNBUg==');
+    assert.deepEqual(Object.keys(allVariantsIdentity.avatarVideos).sort(), [
+      'connecting',
+      'milestone_level_up',
+      'waiting_for_subagents',
+    ]);
 
     const identityFixture = loadFixture<Record<string, unknown>>('identity-updated.json');
     const parsedId = parseControlEventPayload(wrap(identityFixture));
@@ -462,5 +513,45 @@ describe('wire', () => {
       evt2.media.map((m) => ({ id: m.id, kind: m.kind, origin: m.origin })),
     );
     assert.ok(evt1.media.every((m) => m.kind === 'avatar' && m.origin === 'identity'));
+  });
+
+  it('parses stringified resource metadata and stream_event_row eventName/eventPayload', () => {
+    const payload = {
+      response_id: 'resp-rich-meta-1',
+      sections: [],
+      passthrough_payload: {
+        jarvis_envelope: JSON.stringify({
+          stream_event_row: {
+            event_name: 'delta.presentation',
+            display_text: 'Shopping results',
+            payload: {
+              kind: 'shopping_results',
+              data: { products: [{ title: 'Item A' }] },
+            },
+            resources: [
+              {
+                kind: 'web',
+                uri: 'https://example.com/article',
+                label: 'Example Article',
+                metadata: JSON.stringify({
+                  domain: 'example.com',
+                  favicon_url: 'https://example.com/favicon.ico',
+                }),
+              },
+            ],
+          },
+        }),
+      },
+    };
+
+    const parsed = parseRichResponsePayload(encodeRichFixture(payload));
+    assert.ok(parsed);
+    assert.equal(parsed.eventName, 'delta.presentation');
+    assert.equal(parsed.eventPayload?.kind, 'shopping_results');
+    assert.equal(parsed.resources.length, 1);
+    assert.deepEqual(parsed.resources[0]?.metadata, {
+      domain: 'example.com',
+      favicon_url: 'https://example.com/favicon.ico',
+    });
   });
 });

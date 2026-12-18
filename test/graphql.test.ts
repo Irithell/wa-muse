@@ -4,8 +4,17 @@ import { Readable } from 'node:stream';
 import { describe, it } from 'node:test';
 import {
   executeWwwGraphql,
+  fetchAiControls,
+  fetchAiSubscriptionState,
   fetchCanonicalAccessToken,
+  fetchContactsMuseStatus,
+  fetchGenAiPresets,
   fetchHatchLinkedStatus,
+  fetchMetaAiCommands,
+  fetchMetaAiVoiceOptions,
+  fetchWamoSubscriptionInfo,
+  fetchWassBotProfile,
+  fetchWassProfiles,
   invalidateCanonicalToken,
 } from '../src/graphql.js';
 import type { MuseBinaryNode, MuseHost } from '../src/host.js';
@@ -264,5 +273,168 @@ describe('graphql', () => {
     await invalidateCanonicalToken(store, '10000000000001@lid');
     const afterManual = await store.get('canonical-token', ['10000000000001@lid']);
     assert.equal(afterManual['10000000000001@lid'], undefined);
+  });
+
+  it('fetches AI subscription state, WASS profiles, and contacts Muse status with batch validation', async () => {
+    const store = createMemoryMuseKeyStore();
+    await store.set({
+      'canonical-token': {
+        '10000000000001@lid': { accessToken: 'CACHED_OK', obtainedAtMs: Date.now() },
+      },
+    });
+    const host = createStubHost(async () => {
+      throw new Error('Should not call MEX');
+    });
+
+    const subFetch: typeof globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            ai_subscription_state: {
+              remaining_credits: 200000,
+              refresh_credits_date: 1799456173,
+              subscription_tier_friendly_name: 'WhatsApp Plus',
+              is_subscribed: true,
+              is_subscribed_to_ai_benefit: true,
+              subscribed_tier: 'PLUS',
+              affordable_benefits_v2: ['IMAGINE_IMAGE'],
+              benefit_balances: [
+                {
+                  benefit_type: 'IMAGINE_IMAGE',
+                  remaining_credits: 200000,
+                  refresh_date: 1799456173,
+                },
+              ],
+            },
+          },
+        }),
+        { status: 200 },
+      );
+
+    const sub = await fetchAiSubscriptionState(host, store, { fetch: subFetch });
+    assert.equal(sub.remainingCredits, 200000);
+    assert.equal(sub.tierFriendlyName, 'WhatsApp Plus');
+    assert.equal(sub.isSubscribed, true);
+    assert.deepEqual(sub.affordableBenefits, ['IMAGINE_IMAGE']);
+    assert.equal(sub.benefitBalances.length, 1);
+    assert.equal(sub.benefitBalances[0]?.remainingCredits, 200000);
+
+    const wassListFetch: typeof globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            wass_account_list_profiles: [
+              {
+                bot_fbid: '9001',
+                profile_pic_thumb_url: 'https://mmg.whatsapp.net/thumb',
+                is_deprecated: false,
+                generated_emoji: '🤖',
+              },
+            ],
+          },
+        }),
+        { status: 200 },
+      );
+    const profiles = await fetchWassProfiles(host, store, 'MUSE', { fetch: wassListFetch });
+    assert.equal(profiles.length, 1);
+    assert.equal(profiles[0]?.botFbid, '9001');
+    assert.equal(profiles[0]?.generatedEmoji, '🤖');
+
+    const wassOneFetch: typeof globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            get_wass_account_profile: {
+              bot_fbid: '9001',
+              is_deprecated: false,
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    const single = await fetchWassBotProfile(host, store, '9001', undefined, {
+      fetch: wassOneFetch,
+    });
+    assert.equal(single?.botFbid, '9001');
+
+    const contactsFetch: typeof globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            wa_genai_muse_status_for_wa_contact_invites: [
+              {
+                recipient_lid: '20000000000002@lid',
+                has_muse: true,
+                connection_state: 'CONNECTED',
+              },
+            ],
+          },
+        }),
+        { status: 200 },
+      );
+    const contacts = await fetchContactsMuseStatus(
+      host,
+      store,
+      [{ recipientLid: '20000000000002@lid' }],
+      { fetch: contactsFetch },
+    );
+    assert.equal(contacts.length, 1);
+    assert.equal(contacts[0]?.hasMuse, true);
+
+    const tooMany = Array.from({ length: 501 }, (_, i) => ({ recipientLid: `${i}@lid` }));
+    await assert.rejects(
+      fetchContactsMuseStatus(host, store, tooMany, { fetch: contactsFetch }),
+      /at most 500 contacts/,
+    );
+
+    const voiceFetch: typeof globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            xwa_meta_ai_voice_options_for_wa: [
+              { category: 'META_AI_VOICE', name: 'Aspen', identifier: 'Meta_AI_S11', subtitle: 'Medium pitch' },
+            ],
+          },
+        }),
+        { status: 200 },
+      );
+    const voices = await fetchMetaAiVoiceOptions(host, store, { fetch: voiceFetch });
+    assert.equal(voices[0]?.name, 'Aspen');
+    assert.equal(voices[0]?.identifier, 'Meta_AI_S11');
+
+    const cmdFetch: typeof globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: { wa_meta_ai_command_get: [{ id: 'imagine', name: 'imagine', description: 'Create an image' }] },
+        }),
+        { status: 200 },
+      );
+    const cmds = await fetchMetaAiCommands(host, store, { fetch: cmdFetch });
+    assert.equal(cmds[0]?.id, 'imagine');
+
+    const controlsFetch: typeof globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: { xwa_ai_controls: { ai_controls: { content_settings: 'AGE_13_PLUS' } } },
+        }),
+        { status: 200 },
+      );
+    const controls = await fetchAiControls(host, store, { fetch: controlsFetch });
+    assert.equal(controls.contentSettings, 'AGE_13_PLUS');
+
+    const wamoFetch: typeof globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: { xwa_query_wamo_afs_subscription_info: { error_code: 'NO_WAMO_AFS_SUBSCRIPTION', subscription_info: null } },
+        }),
+        { status: 200 },
+      );
+    const wamo = await fetchWamoSubscriptionInfo(host, store, { fetch: wamoFetch });
+    assert.equal(wamo.errorCode, 'NO_WAMO_AFS_SUBSCRIPTION');
+
+    const presetsFetch: typeof globalThis.fetch = async () =>
+      new Response(JSON.stringify({ data: { xfb_genai_media_preset_list: [] } }), { status: 200 });
+    const presets = await fetchGenAiPresets(host, store, { fetch: presetsFetch });
+    assert.ok('xfb_genai_media_preset_list' in presets);
   });
 });

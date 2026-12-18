@@ -87,7 +87,7 @@ await start()
 
 Sends a WASA end-to-end encrypted message to the linked `@bot` JID (`SecretEncryptedMessage` inside Signal) and simultaneously sends a plaintext `deviceSentMessage` to your own primary device so the official WhatsApp client renders the message cleanly without a compatibility tombstone. `sendText(text, options)` is an alias for `sendMessage({ text }, options)`.
 
-`sendMessage()`, `ask()`, and `askStream()` support text as well as outbound MMS media (`image`, `document`, `audio` / `ptt`, and `video`):
+`sendMessage()`, `ask()`, and `askStream()` support text as well as outbound MMS media (`image`, `document`, `audio` / `ptt`, `video`, `sticker`, and `ptv`):
 
 ```ts
 const sent = await muse.sendMessage(
@@ -110,10 +110,11 @@ const docReply = await muse.ask({
 })
 ```
 
-### `muse.ask(text, options?)` & `muse.askStream(text, options?)`
+### `muse.ask(prompt, options?)` & `muse.askStream(prompt, options?)`
 
-- `ask()` sends `text` and resolves with the final `MuseIncomingMessage` (`edit="last"` or `edit="full"`).
-- `askStream()` returns an `AsyncIterable<MuseMessage>` yielding each cumulative streaming update (`status: 'streaming'`) followed by the final reply (`status: 'final'`).
+- `ask()` sends `prompt` (text string or `MuseMessageContent`) and resolves with the final `MuseIncomingMessage` (`edit="last"` or `edit="full"`). When Muse emits an intermediate `eventName === 'delta.presentation'` card (such as shopping product cards) before the assistant's textual summary, `ask()` defers past `delta.presentation` and resolves on the subsequent `message.assistant` reply while `message` and `messages.upsert` still emit both.
+- `askStream()` returns an `AsyncIterable<MuseMessage>` yielding each cumulative streaming update (`status: 'streaming'`, including any intermediate `delta.presentation` cards and their media) followed by the final reply (`status: 'final'`).
+- Rich responses expose structured `resources` (including parsed JSON `metadata` such as `domain` and `favicon_url`), `inlineWidgets`, `eventName`, and `eventPayload` alongside `text`, `sections`, and `media`.
 - Concurrent `ask()` / `askStream()` calls targeting the same `botJid` are serialized automatically so replies never cross wires.
 
 ```ts
@@ -137,7 +138,10 @@ for await (const chunk of muse.askStream('Explain WASA in two sentences', { time
 | — | `bootstrap` | `MuseBootstrapEvent` | `channel.bootstrap` response listing accepted event streams. |
 | — | `hitl` | `MuseHitlApprovalEvent` | HITL approval request/update (`approvalId`, `status`, `decisionOptions`, `payload`). |
 | — | `notification` | `MuseNotificationEvent` | In-channel agent notification (`title`, `body`, `notificationType`, `expiresAtMs`). |
-| — | `event` | `MuseGenericControlEvent` | Other Hatch control events (`activity.updated`, `browser_task.presentation`, `ideas.snapshot`, etc.). |
+| — | `activity` | `MuseActivityUpdatedEvent` | Activity update (`activity.updated`). |
+| — | `browserTask` | `MuseBrowserTaskEvent` | Agent browser task presentation (`browser_task.presentation`). |
+| — | `ideas` | `MuseIdeasSnapshotEvent` | Ideas snapshot (`ideas.snapshot`). |
+| — | `event` | `MuseGenericControlEvent` | Other Hatch control events. |
 | — | `receipt` | `StanzaAckEvent` | Delivery and `read` receipts from `@bot`. |
 | — | `debug` | `MuseDebugEvent` | Sanitized diagnostic reasons for dropped/unhandled stanzas (`no_root_secret`, `decrypt_failed`, `unknown_control_event`, etc.). Zero overhead when no listener is attached. |
 | — | `error` | `Error` | Asynchronous errors raised while handling incoming stanzas. |
@@ -172,7 +176,7 @@ Available download helpers:
 Request agent metadata and act on HITL approvals on demand over WASA-encrypted `hatchMetadataSync` (`ProtocolMessage` type `35`):
 
 ```ts
-// Pull agent name, static avatar, and animated video variants (idle, working, making_something) on demand
+// Pull agent name, static avatar, and all animated video variants (e.g. connecting, idle, making_something, milestone_level_up, waiting_for_subagents, working) on demand
 const identity = await muse.fetchIdentity()
 console.log(identity.name, Object.keys(identity.avatarVideos))
 if (identity.avatarStatic) {
@@ -198,12 +202,24 @@ Available RPC helpers:
 - `muse.fetchIdentity(options?)` -> `Promise<MuseIdentityEvent>`
 - `muse.decideApproval({ approvalId, decision, alwaysScope?, credentialId? }, options?)` -> `Promise<MuseRpcResult>`
 - `muse.selectPayment({ approvalId, paymentId }, options?)` -> `Promise<MuseRpcResult>`
+- `muse.executeIdea(params, options?)` -> `Promise<MuseRpcResult>`
 
-## Linked Channel Status & GraphQL `doc_id` Overrides
+## Account Status, Subscription Credits, WASS Profiles & GraphQL `doc_id` Overrides
 
 ```ts
 const status = await muse.getLinkedStatus()
 console.log(status.isPaired, status.channelFbid, status.vmType, status.vmState)
+
+const sub = await muse.getAiSubscriptionState()
+console.log(sub.tierFriendlyName, sub.remainingCredits, sub.refreshCreditsDate)
+
+const profiles = await muse.listWassProfiles('MUSE')
+const contacts = await muse.getContactsMuseStatus([{ recipientLid: '123456@lid' }])
+const voices = await muse.getVoiceOptions()
+const commands = await muse.getAiCommands()
+const controls = await muse.getAiControls()
+const wamo = await muse.getWamoSubscriptionInfo()
+const presets = await muse.getGenAiPresets()
 ```
 
 `getLinkedStatus()` exchanges an ephemeral RSA-2048 key over `<iq xmlns="w:mex">` (`WWWTradeNonceForAccessTokens`) once (deduplicated across concurrent calls) and caches the Canonical User Access Token in `MuseKeyStore`. If GraphQL returns HTTP 401/auth error, the cached token is invalidated without auto-retrying the single-use nonce.
@@ -229,6 +245,7 @@ Keys are namespaced by your account JID (`ownLid ?? ownPn`), with transparent re
 
 - **One socket per process:** Baileys does not yet expose a hook for unknown SyncD `SyncActionValue` fields, so `createBaileysMuseHost()` observes `proto.SyncActionData.decode` globally, gated by each host's active `resyncAppState()` window. Running multiple WhatsApp accounts in the same Node.js process can still race if two hosts call `resyncAppState()` concurrently; isolate accounts in separate processes.
 - **One in-flight `ask()` per `botJid`:** Live protocol analysis confirmed `<meta target_id>` carries the `root_secret` stanza ID rather than the user's question ID, and `session_id` is thread-level. `ask()` and `askStream()` therefore serialize prompts per `botJid`.
+- **Companion Web GraphQL mutation boundary:** All WWW GraphQL queries exposed by `wa-muse` return HTTP 200 on `https://graph.whatsapp.com/graphql`. Server-side `Hatch*` mutations (such as `HatchGenAbraAccessTokenMutation` and `HatchSubscriptionGetMutation`) currently return `field_exception` (`1675030`) for Companion Web canonical tokens, so VM Control/Data Plane tunneling is not available on Companion Web sessions.
 - **Reverse-engineered protocol & account risk:** Muse/Hatch is an undocumented Meta/WhatsApp protocol. Wire formats, protobuf fields, or GraphQL `doc_id`s may change without notice, and automated usage carries a risk of account restriction or ban. Use at your own risk.
 
 ## Examples & Development
@@ -249,7 +266,7 @@ npm test
 npm run build
 ```
 
-See [DESIGN.md](./DESIGN.md) for wire-format details, cryptography, verified hypotheses, and Phase 2 scope.
+See [DESIGN.md](./DESIGN.md) for wire-format details, cryptography, verified protocol semantics, and known server-side boundaries.
 
 ## License
 

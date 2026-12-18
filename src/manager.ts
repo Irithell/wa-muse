@@ -9,9 +9,27 @@ import {
   selectActiveRootSecret,
 } from './crypto.js';
 import {
+  fetchAiControls,
+  fetchAiSubscriptionState,
+  fetchContactsMuseStatus,
+  fetchGenAiPresets,
   fetchHatchLinkedStatus,
+  fetchMetaAiCommands,
+  fetchMetaAiVoiceOptions,
+  fetchWamoSubscriptionInfo,
+  fetchWassBotProfile,
+  fetchWassProfiles,
+  type AiControlsState,
+  type AiSubscriptionState,
+  type ContactMuseStatus,
+  type ContactMuseStatusInput,
   type HatchLinkedStatus,
+  type MetaAiCommand,
+  type MetaAiVoiceOption,
   type MuseGraphqlDocIds,
+  type WamoSubscriptionInfo,
+  type WassBotProfile,
+  type WassProductType,
   type WwwGraphqlOptions,
 } from './graphql.js';
 import type {
@@ -40,11 +58,14 @@ import {
   parseControlEventMessage,
   parseRichResponseMessage,
   sanitizeLogPayload,
+  type MuseActivityUpdatedEvent,
   type MuseAgentStatusEvent,
   type MuseBootstrapEvent,
+  type MuseBrowserTaskEvent,
   type MuseGenericControlEvent,
   type MuseHitlApprovalEvent,
   type MuseHitlDecision,
+  type MuseIdeasSnapshotEvent,
   type MuseIdentityEvent,
   type MuseMediaDescriptor,
   type MuseNotificationEvent,
@@ -113,6 +134,18 @@ export type MuseMessageContent =
       caption?: string;
       seconds?: number;
       gifPlayback?: boolean;
+    }
+  | {
+      sticker: Uint8Array;
+      mimetype?: string;
+      isAnimated?: boolean;
+      width?: number;
+      height?: number;
+    }
+  | {
+      ptv: Uint8Array;
+      mimetype?: string;
+      seconds?: number;
     };
 
 export interface MuseEvEvents {
@@ -234,6 +267,9 @@ export interface MuseManagerEvents {
   bootstrap: [event: MuseBootstrapEvent];
   hitl: [event: MuseHitlApprovalEvent];
   notification: [event: MuseNotificationEvent];
+  activity: [event: MuseActivityUpdatedEvent];
+  browserTask: [event: MuseBrowserTaskEvent];
+  ideas: [event: MuseIdeasSnapshotEvent];
   event: [event: MuseGenericControlEvent];
   stream: [message: MuseIncomingMessage];
   message: [message: MuseIncomingMessage];
@@ -560,6 +596,33 @@ export class MuseManager extends EventEmitter {
             seq: controlEvent.seq,
             timestampMs: controlEvent.timestampMs,
           });
+        } else if (controlEvent.kind === 'activity.updated') {
+          this.emit('activity', controlEvent);
+          this.emit('event', {
+            kind: 'event',
+            eventName: 'activity.updated',
+            payload: controlEvent.payload,
+            seq: controlEvent.seq,
+            timestampMs: controlEvent.timestampMs,
+          });
+        } else if (controlEvent.kind === 'browser_task.presentation') {
+          this.emit('browserTask', controlEvent);
+          this.emit('event', {
+            kind: 'event',
+            eventName: 'browser_task.presentation',
+            payload: controlEvent.payload,
+            seq: controlEvent.seq,
+            timestampMs: controlEvent.timestampMs,
+          });
+        } else if (controlEvent.kind === 'ideas.snapshot') {
+          this.emit('ideas', controlEvent);
+          this.emit('event', {
+            kind: 'event',
+            eventName: 'ideas.snapshot',
+            payload: controlEvent.payload,
+            seq: controlEvent.seq,
+            timestampMs: controlEvent.timestampMs,
+          });
         } else if (controlEvent.kind === 'event') {
           this.emit('event', controlEvent);
         } else {
@@ -660,16 +723,86 @@ export class MuseManager extends EventEmitter {
     return waitPromise;
   }
 
-  async getLinkedStatus(options: WwwGraphqlOptions = {}): Promise<HatchLinkedStatus> {
-    this.assertNotDestroyed();
-    return fetchHatchLinkedStatus(this.host, this.store, {
+  private mergeGraphqlOptions(options: WwwGraphqlOptions = {}): WwwGraphqlOptions {
+    return {
       ...this.defaultGraphqlOptions,
       ...options,
       docIds: {
         ...this.defaultGraphqlOptions.docIds,
         ...options.docIds,
       },
-    });
+    };
+  }
+
+  async getLinkedStatus(options: WwwGraphqlOptions = {}): Promise<HatchLinkedStatus> {
+    this.assertNotDestroyed();
+    return fetchHatchLinkedStatus(this.host, this.store, this.mergeGraphqlOptions(options));
+  }
+
+  async getAiSubscriptionState(options: WwwGraphqlOptions = {}): Promise<AiSubscriptionState> {
+    this.assertNotDestroyed();
+    return fetchAiSubscriptionState(this.host, this.store, this.mergeGraphqlOptions(options));
+  }
+
+  async listWassProfiles(
+    product?: WassProductType,
+    options: WwwGraphqlOptions = {},
+  ): Promise<WassBotProfile[]> {
+    this.assertNotDestroyed();
+    return fetchWassProfiles(this.host, this.store, product, this.mergeGraphqlOptions(options));
+  }
+
+  async getWassBotProfile(
+    botFbid: string,
+    groupJid?: string,
+    options: WwwGraphqlOptions = {},
+  ): Promise<WassBotProfile | null> {
+    this.assertNotDestroyed();
+    return fetchWassBotProfile(
+      this.host,
+      this.store,
+      botFbid,
+      groupJid,
+      this.mergeGraphqlOptions(options),
+    );
+  }
+
+  async getContactsMuseStatus(
+    contacts: ContactMuseStatusInput[],
+    options: WwwGraphqlOptions = {},
+  ): Promise<ContactMuseStatus[]> {
+    this.assertNotDestroyed();
+    return fetchContactsMuseStatus(
+      this.host,
+      this.store,
+      contacts,
+      this.mergeGraphqlOptions(options),
+    );
+  }
+
+  async getVoiceOptions(options: WwwGraphqlOptions = {}): Promise<MetaAiVoiceOption[]> {
+    this.assertNotDestroyed();
+    return fetchMetaAiVoiceOptions(this.host, this.store, this.mergeGraphqlOptions(options));
+  }
+
+  async getAiCommands(options: WwwGraphqlOptions = {}): Promise<MetaAiCommand[]> {
+    this.assertNotDestroyed();
+    return fetchMetaAiCommands(this.host, this.store, this.mergeGraphqlOptions(options));
+  }
+
+  async getAiControls(options: WwwGraphqlOptions = {}): Promise<AiControlsState> {
+    this.assertNotDestroyed();
+    return fetchAiControls(this.host, this.store, this.mergeGraphqlOptions(options));
+  }
+
+  async getWamoSubscriptionInfo(options: WwwGraphqlOptions = {}): Promise<WamoSubscriptionInfo> {
+    this.assertNotDestroyed();
+    return fetchWamoSubscriptionInfo(this.host, this.store, this.mergeGraphqlOptions(options));
+  }
+
+  async getGenAiPresets(options: WwwGraphqlOptions = {}): Promise<Record<string, unknown>> {
+    this.assertNotDestroyed();
+    return fetchGenAiPresets(this.host, this.store, this.mergeGraphqlOptions(options));
   }
 
   private async buildOutboundPayload(
@@ -774,6 +907,64 @@ export class MuseManager extends EventEmitter {
         },
         stanzaType: 'media',
         encMediaType: mediaType,
+      };
+    }
+
+    if ('sticker' in content) {
+      const mimetype = content.mimetype ?? 'image/webp';
+      validateOutboundMedia(content.sticker, mimetype, options.maxMediaBytes);
+      const uploaded = await this.host.uploadMms({
+        bytes: content.sticker,
+        mediaType: 'sticker',
+        timeoutMs: options.mediaUploadTimeoutMs,
+      });
+      validateMmsUploadResult(uploaded);
+      return {
+        messageFields: {
+          stickerMessage: {
+            url: uploaded.mediaUrl,
+            directPath: uploaded.directPath,
+            mimetype,
+            isAnimated: content.isAnimated,
+            width: content.width,
+            height: content.height,
+            fileSha256: uploaded.fileSha256,
+            fileEncSha256: uploaded.fileEncSha256,
+            fileLength: uploaded.fileLength,
+            mediaKey: uploaded.mediaKey,
+            mediaKeyTimestamp: uploaded.mediaKeyTimestamp,
+          },
+        },
+        stanzaType: 'media',
+        encMediaType: 'sticker',
+      };
+    }
+
+    if ('ptv' in content) {
+      const mimetype = content.mimetype ?? 'video/mp4';
+      validateOutboundMedia(content.ptv, mimetype, options.maxMediaBytes);
+      const uploaded = await this.host.uploadMms({
+        bytes: content.ptv,
+        mediaType: 'ptv',
+        timeoutMs: options.mediaUploadTimeoutMs,
+      });
+      validateMmsUploadResult(uploaded);
+      return {
+        messageFields: {
+          ptvMessage: {
+            url: uploaded.mediaUrl,
+            directPath: uploaded.directPath,
+            mimetype,
+            seconds: content.seconds,
+            fileSha256: uploaded.fileSha256,
+            fileEncSha256: uploaded.fileEncSha256,
+            fileLength: uploaded.fileLength,
+            mediaKey: uploaded.mediaKey,
+            mediaKeyTimestamp: uploaded.mediaKeyTimestamp,
+          },
+        },
+        stanzaType: 'media',
+        encMediaType: 'ptv',
       };
     }
 
@@ -991,6 +1182,9 @@ export class MuseManager extends EventEmitter {
         if (expectedBotJid && msg.botJid !== expectedBotJid) {
           return;
         }
+        if (msg.eventName === 'delta.presentation') {
+          return;
+        }
         cleanup();
         resolve(msg);
       };
@@ -1136,6 +1330,7 @@ export class MuseManager extends EventEmitter {
         if (expectedBotJid && incoming.botJid !== expectedBotJid) {
           return;
         }
+        const isTerminal = incoming.isFinal && incoming.eventName !== 'delta.presentation';
         if (incoming.text.length > 0) {
           lastText = incoming.text;
         }
@@ -1147,9 +1342,12 @@ export class MuseManager extends EventEmitter {
         const msg = toMuseMessage(incoming);
         msg.text = lastText;
         msg.media = [...seenMedia.values()];
+        if (!isTerminal) {
+          msg.status = 'streaming';
+        }
         buffered.push(msg);
 
-        if (incoming.isFinal) {
+        if (isTerminal) {
           done = true;
           cleanup();
         }
@@ -1477,6 +1675,14 @@ export class MuseManager extends EventEmitter {
       },
       { timeoutMs: 10_000, ...options },
     );
+  }
+
+  /** Executes an idea card via `ideas.execute` over `hatchMetadataSync`. */
+  async executeIdea(
+    params: Record<string, unknown>,
+    options: MuseRpcOptions = {},
+  ): Promise<MuseRpcResult> {
+    return this.requestMetadata('ideas.execute', params, options);
   }
 
   async downloadMedia(
