@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Outbound media support in `sendMessage()`, `ask()`, and `askStream()` for `image`, `document`, `audio` (including `ptt`), and `video` payloads via `MuseHost.uploadMms()`, wrapped in WASA `SecretEncryptedMessage` for `@bot` and plaintext `deviceSentMessage` for own primary device.
 - Outbound media pre-upload validations (`validateOutboundMedia`, `validateMmsUploadResult`, `DEFAULT_MAX_OUTBOUND_MEDIA_BYTES`) rejecting empty payloads, oversized files, blocked executable MIME types, and invalid MMS upload metadata.
+- Client-initiated `hatchMetadataSync` RPC support (`requestMetadata`, `bootstrap`, `fetchIdentity`, `decideApproval`, `selectPayment`) with `requestId` correlation, 60,000-byte payload limit, and `body_encoding: "gzip"` response decoding.
+- Structured identity fields (`name`, `avatarStatic`, `avatarVideos.{idle,working,making_something}`) on `MuseIdentityEvent`, `online` on `MuseAgentStatusEvent`, and typed `hitl` (`MuseHitlApprovalEvent`) and `notification` (`MuseNotificationEvent`) events.
 
 ## [0.2.0] - 2026-12-18
 
