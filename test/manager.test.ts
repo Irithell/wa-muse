@@ -463,4 +463,126 @@ describe('manager', () => {
       muse.destroy();
     }
   });
+
+  it('emits sanitized debug events for every msmsg drop reason instead of silently dropping', async () => {
+    const fake = createFakeHost();
+    const store = createMemoryMuseKeyStore();
+    const muse = createMuseManager(fake.host, { store });
+
+    const debugEvents: Array<{ reason: string; stanzaId?: string; detail?: unknown }> = [];
+    muse.on('debug', (evt) => {
+      debugEvents.push(evt);
+    });
+
+    await fake.emitMsmsg({
+      stanzaId: 'DROP_NO_SECRET',
+      from: botJid,
+      editMode: 'full',
+      editTargetId: '',
+      encBytes: new Uint8Array([1, 2, 3]),
+    });
+
+    await store.set({ 'wasa-root-secret': { default: rootRecord } });
+
+    const origOwnLid = fake.host.ownLid;
+    const origOwnPn = fake.host.ownPn;
+    fake.host.ownLid = () => undefined;
+    fake.host.ownPn = () => undefined;
+    await fake.emitMsmsg({
+      stanzaId: 'DROP_NO_SELF',
+      from: botJid,
+      editMode: 'full',
+      editTargetId: '',
+      encBytes: new Uint8Array([1, 2, 3]),
+    });
+    fake.host.ownLid = origOwnLid;
+    fake.host.ownPn = origOwnPn;
+
+    await fake.emitMsmsg({
+      stanzaId: 'DROP_DECRYPT',
+      from: botJid,
+      editMode: 'full',
+      editTargetId: '',
+      encBytes: new Uint8Array([1, 2, 3, 4]),
+    });
+
+    await fake.emitMsmsg({
+      stanzaId: 'DROP_PARSE',
+      from: botJid,
+      editMode: 'full',
+      editTargetId: '',
+      encBytes: encryptMsmsgPayload({
+        rootSecret,
+        stanzaId: 'DROP_PARSE',
+        senderLidJid: selfLid,
+        botJid,
+        plaintext: new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff]),
+      }),
+    });
+
+    const unknownControlProto = proto.Message.encode({
+      protocolMessage: {
+        type: proto.Message.ProtocolMessage.Type.AI_METADATA_OPERATION,
+        aiMetadataOperation: {
+          hatchMetadataSync: {
+            data: Buffer.from(
+              JSON.stringify({
+                version: 1,
+                type: 'unexpected',
+                secret_token: 'super-secret-value',
+              }),
+              'utf8',
+            ),
+          },
+        },
+      },
+    }).finish();
+    await fake.emitMsmsg({
+      stanzaId: 'DROP_UNKNOWN_CTRL',
+      from: botJid,
+      editMode: 'full',
+      editTargetId: '',
+      encBytes: encryptMsmsgPayload({
+        rootSecret,
+        stanzaId: 'DROP_UNKNOWN_CTRL',
+        senderLidJid: selfLid,
+        botJid,
+        plaintext: unknownControlProto,
+      }),
+    });
+
+    const noPayloadProto = proto.Message.encode({
+      conversation: 'plain non-rich message',
+    }).finish();
+    await fake.emitMsmsg({
+      stanzaId: 'DROP_NO_PAYLOAD',
+      from: botJid,
+      editMode: 'full',
+      editTargetId: '',
+      encBytes: encryptMsmsgPayload({
+        rootSecret,
+        stanzaId: 'DROP_NO_PAYLOAD',
+        senderLidJid: selfLid,
+        botJid,
+        plaintext: noPayloadProto,
+      }),
+    });
+
+    assert.deepEqual(
+      debugEvents.map((e) => [e.stanzaId, e.reason]),
+      [
+        ['DROP_NO_SECRET', 'no_root_secret'],
+        ['DROP_NO_SELF', 'no_self_jid'],
+        ['DROP_DECRYPT', 'decrypt_failed'],
+        ['DROP_PARSE', 'parse_failed'],
+        ['DROP_UNKNOWN_CTRL', 'unknown_control_event'],
+        ['DROP_NO_PAYLOAD', 'no_payload'],
+      ],
+    );
+
+    const unknownCtrlDetail = debugEvents[4]?.detail as Record<string, unknown>;
+    assert.match(String(unknownCtrlDetail.secret_token), /^<redacted:/);
+
+    muse.destroy();
+  });
 });

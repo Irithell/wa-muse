@@ -36,6 +36,8 @@ export {
   createMuseManager,
   MuseManager,
   type MuseAskOptions,
+  type MuseDebugEvent,
+  type MuseDropReason,
   type MuseIncomingMessage,
   type MuseManagerEvents,
   type MuseManagerOptions,

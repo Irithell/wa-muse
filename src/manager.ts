@@ -28,6 +28,7 @@ import {
 import {
   parseControlEventMessage,
   parseRichResponseMessage,
+  sanitizeLogPayload,
   type MuseAgentStatusEvent,
   type MuseBootstrapEvent,
   type MuseGenericControlEvent,
@@ -35,6 +36,21 @@ import {
   type MuseMediaDescriptor,
   type MuseRichResponse,
 } from './wire.js';
+
+export type MuseDropReason =
+  | 'no_root_secret'
+  | 'no_self_jid'
+  | 'decrypt_failed'
+  | 'no_payload'
+  | 'unknown_control_event'
+  | 'parse_failed';
+
+export interface MuseDebugEvent {
+  reason: MuseDropReason;
+  stanzaId?: string;
+  from?: string;
+  detail?: unknown;
+}
 
 export interface MuseIncomingMessage extends MuseRichResponse {
   stanzaId: string;
@@ -85,6 +101,7 @@ export interface MuseManagerEvents {
   stream: [message: MuseIncomingMessage];
   message: [message: MuseIncomingMessage];
   receipt: [receipt: StanzaAckEvent];
+  debug: [info: MuseDebugEvent];
   error: [error: Error];
 }
 
@@ -208,14 +225,34 @@ export class MuseManager extends EventEmitter {
     return found;
   }
 
+  private emitDebug(
+    reason: MuseDropReason,
+    meta: { stanzaId?: string; from?: string },
+    getDetail?: () => unknown,
+  ): void {
+    if (this.listenerCount('debug') === 0) {
+      return;
+    }
+    const detail = getDetail ? sanitizeLogPayload(getDetail()) : undefined;
+    this.emit('debug', {
+      reason,
+      stanzaId: meta.stanzaId,
+      from: meta.from,
+      detail,
+    });
+  }
+
   private async handleIncomingMsmsg(stanza: IncomingMsmsgStanza): Promise<void> {
     try {
+      const meta = { stanzaId: stanza.stanzaId, from: stanza.from };
       const record = await this.resolveRootSecretRecord(stanza.from);
       if (!record) {
+        this.emitDebug('no_root_secret', meta);
         return;
       }
       const active = selectActiveRootSecret(record);
       if (!active) {
+        this.emitDebug('no_root_secret', meta, () => ({ entries: record.entries.length }));
         return;
       }
 
@@ -223,6 +260,7 @@ export class MuseManager extends EventEmitter {
         (jid): jid is string => Boolean(jid),
       );
       if (selfJids.length === 0) {
+        this.emitDebug('no_self_jid', meta);
         return;
       }
 
@@ -235,10 +273,25 @@ export class MuseManager extends EventEmitter {
         encBytes: stanza.encBytes,
       });
       if (!decrypted) {
+        this.emitDebug('decrypt_failed', meta, () => ({
+          editMode: stanza.editMode,
+          editTargetId: stanza.editTargetId,
+          encLength: stanza.encBytes.length,
+        }));
         return;
       }
 
-      const decoded = proto.Message.decode(decrypted.plaintext);
+      let decoded: proto.Message;
+      try {
+        decoded = proto.Message.decode(decrypted.plaintext);
+      } catch (err) {
+        this.emitDebug('parse_failed', meta, () => ({
+          error: err instanceof Error ? err.message : String(err),
+          plaintextLength: decrypted.plaintext.length,
+        }));
+        return;
+      }
+
       const controlEvent = parseControlEventMessage(decoded);
       if (controlEvent) {
         if (controlEvent.kind === 'agent.status') {
@@ -249,12 +302,17 @@ export class MuseManager extends EventEmitter {
           this.emit('bootstrap', controlEvent);
         } else if (controlEvent.kind === 'event') {
           this.emit('event', controlEvent);
+        } else {
+          this.emitDebug('unknown_control_event', meta, () => controlEvent.raw);
         }
         return;
       }
 
       const rich = parseRichResponseMessage(decoded);
       if (!rich) {
+        this.emitDebug('no_payload', meta, () => ({
+          keys: Object.keys(proto.Message.toObject(decoded)),
+        }));
         return;
       }
 
