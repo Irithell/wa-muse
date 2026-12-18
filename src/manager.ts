@@ -116,6 +116,8 @@ export class MuseManager extends EventEmitter {
   private readonly defaultGraphqlOptions: WwwGraphqlOptions;
   private readonly disposers: Array<() => void> = [];
   private readonly pendingWaiters = new Set<(err: Error) => void>();
+  private readonly messageWaiters = new Set<(msg: MuseIncomingMessage) => void>();
+  private readonly askQueues = new Map<string, Promise<void>>();
   private cachedRootSecret: WasaRootSecretRecord | null = null;
   private destroyed = false;
 
@@ -268,6 +270,9 @@ export class MuseManager extends EventEmitter {
       };
 
       if (isFinal) {
+        for (const waiter of [...this.messageWaiters]) {
+          waiter(incoming);
+        }
         this.emit('message', incoming);
       } else {
         this.emit('stream', incoming);
@@ -479,11 +484,15 @@ export class MuseManager extends EventEmitter {
     }
   }
 
-  async ask(text: string, options: MuseAskOptions = {}): Promise<MuseIncomingMessage> {
+  private async runSingleAsk(
+    text: string,
+    options: MuseAskOptions,
+  ): Promise<MuseIncomingMessage> {
     this.assertNotDestroyed();
     const timeoutMs = options.timeoutMs ?? 60_000;
     const expectedBotJid = options.botJid ?? this.defaultBotJid;
 
+    let cancel!: (err: Error) => void;
     const replyPromise = new Promise<MuseIncomingMessage>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -493,13 +502,14 @@ export class MuseManager extends EventEmitter {
           timer = undefined;
         }
         this.pendingWaiters.delete(fail);
-        this.off('message', onMessage);
+        this.messageWaiters.delete(onMessage);
       };
 
       const fail = (err: Error): void => {
         cleanup();
         reject(err);
       };
+      cancel = fail;
 
       const onMessage = (msg: MuseIncomingMessage): void => {
         if (expectedBotJid && msg.botJid !== expectedBotJid) {
@@ -510,7 +520,7 @@ export class MuseManager extends EventEmitter {
       };
 
       this.pendingWaiters.add(fail);
-      this.on('message', onMessage);
+      this.messageWaiters.add(onMessage);
       timer = setTimeout(() => {
         fail(
           new DOMException(
@@ -526,11 +536,46 @@ export class MuseManager extends EventEmitter {
     try {
       await this.sendText(text, options);
     } catch (err) {
-      this.rejectPendingWaiters(err instanceof Error ? err : new Error(String(err)));
+      cancel(err instanceof Error ? err : new Error(String(err)));
       throw err;
     }
 
     return replyPromise;
+  }
+
+  async ask(text: string, options: MuseAskOptions = {}): Promise<MuseIncomingMessage> {
+    this.assertNotDestroyed();
+    const queueKey = options.botJid ?? this.defaultBotJid ?? DEFAULT_ROOT_SECRET_KEY;
+    const previous = this.askQueues.get(queueKey) ?? Promise.resolve();
+
+    let releaseQueue!: () => void;
+    const currentTurn = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    const nextQueue = previous.then(() => currentTurn);
+    this.askQueues.set(queueKey, nextQueue);
+
+    const waitForTurn = new Promise<void>((resolve, reject) => {
+      const fail = (err: Error): void => {
+        this.pendingWaiters.delete(fail);
+        reject(err);
+      };
+      this.pendingWaiters.add(fail);
+      void previous.then(() => {
+        this.pendingWaiters.delete(fail);
+        resolve();
+      });
+    });
+
+    try {
+      await waitForTurn;
+      return await this.runSingleAsk(text, options);
+    } finally {
+      releaseQueue();
+      if (this.askQueues.get(queueKey) === nextQueue) {
+        this.askQueues.delete(queueKey);
+      }
+    }
   }
 
   async downloadMedia(
