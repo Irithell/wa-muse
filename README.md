@@ -87,7 +87,7 @@ await start()
 
 Sends a WASA end-to-end encrypted message to the linked `@bot` JID (`SecretEncryptedMessage` inside Signal) and simultaneously sends a plaintext `deviceSentMessage` to your own primary device so the official WhatsApp client renders the message cleanly without a compatibility tombstone. `sendText(text, options)` is an alias for `sendMessage({ text }, options)`.
 
-`sendMessage()`, `ask()`, and `askStream()` support text as well as outbound MMS media (`image`, `document`, `audio` / `ptt`, and `video`):
+`sendMessage()`, `ask()`, and `askStream()` support text as well as outbound MMS media (`image`, `document`, `audio` / `ptt`, `video`, `sticker`, and `ptv`):
 
 ```ts
 const sent = await muse.sendMessage(
@@ -137,7 +137,10 @@ for await (const chunk of muse.askStream('Explain WASA in two sentences', { time
 | — | `bootstrap` | `MuseBootstrapEvent` | `channel.bootstrap` response listing accepted event streams. |
 | — | `hitl` | `MuseHitlApprovalEvent` | HITL approval request/update (`approvalId`, `status`, `decisionOptions`, `payload`). |
 | — | `notification` | `MuseNotificationEvent` | In-channel agent notification (`title`, `body`, `notificationType`, `expiresAtMs`). |
-| — | `event` | `MuseGenericControlEvent` | Other Hatch control events (`activity.updated`, `browser_task.presentation`, `ideas.snapshot`, etc.). |
+| — | `activity` | `MuseActivityUpdatedEvent` | Activity update (`activity.updated`). |
+| — | `browserTask` | `MuseBrowserTaskEvent` | Agent browser task presentation (`browser_task.presentation`). |
+| — | `ideas` | `MuseIdeasSnapshotEvent` | Ideas snapshot (`ideas.snapshot`). |
+| — | `event` | `MuseGenericControlEvent` | Other Hatch control events. |
 | — | `receipt` | `StanzaAckEvent` | Delivery and `read` receipts from `@bot`. |
 | — | `debug` | `MuseDebugEvent` | Sanitized diagnostic reasons for dropped/unhandled stanzas (`no_root_secret`, `decrypt_failed`, `unknown_control_event`, etc.). Zero overhead when no listener is attached. |
 | — | `error` | `Error` | Asynchronous errors raised while handling incoming stanzas. |
@@ -198,6 +201,7 @@ Available RPC helpers:
 - `muse.fetchIdentity(options?)` -> `Promise<MuseIdentityEvent>`
 - `muse.decideApproval({ approvalId, decision, alwaysScope?, credentialId? }, options?)` -> `Promise<MuseRpcResult>`
 - `muse.selectPayment({ approvalId, paymentId }, options?)` -> `Promise<MuseRpcResult>`
+- `muse.executeIdea(params, options?)` -> `Promise<MuseRpcResult>`
 
 ## Account Status, Subscription Credits, WASS Profiles & GraphQL `doc_id` Overrides
 
@@ -210,6 +214,11 @@ console.log(sub.tierFriendlyName, sub.remainingCredits, sub.refreshCreditsDate)
 
 const profiles = await muse.listWassProfiles('MUSE')
 const contacts = await muse.getContactsMuseStatus([{ recipientLid: '123456@lid' }])
+const voices = await muse.getVoiceOptions()
+const commands = await muse.getAiCommands()
+const controls = await muse.getAiControls()
+const wamo = await muse.getWamoSubscriptionInfo()
+const presets = await muse.getGenAiPresets()
 ```
 
 `getLinkedStatus()` exchanges an ephemeral RSA-2048 key over `<iq xmlns="w:mex">` (`WWWTradeNonceForAccessTokens`) once (deduplicated across concurrent calls) and caches the Canonical User Access Token in `MuseKeyStore`. If GraphQL returns HTTP 401/auth error, the cached token is invalidated without auto-retrying the single-use nonce.

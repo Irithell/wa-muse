@@ -9,11 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Outbound media support in `sendMessage()`, `ask()`, and `askStream()` for `image`, `document`, `audio` (including `ptt`), and `video` payloads via `MuseHost.uploadMms()`, wrapped in WASA `SecretEncryptedMessage` for `@bot` and plaintext `deviceSentMessage` for own primary device.
+- Outbound media support in `sendMessage()`, `ask()`, and `askStream()` for `image`, `document`, `audio` (including `ptt`), `video`, `sticker`, and `ptv` payloads via `MuseHost.uploadMms()`, wrapped in WASA `SecretEncryptedMessage` for `@bot` and plaintext `deviceSentMessage` for own primary device.
 - Outbound media pre-upload validations (`validateOutboundMedia`, `validateMmsUploadResult`, `DEFAULT_MAX_OUTBOUND_MEDIA_BYTES`) rejecting empty payloads, oversized files, blocked executable MIME types, and invalid MMS upload metadata.
-- Client-initiated `hatchMetadataSync` RPC support (`requestMetadata`, `bootstrap`, `fetchIdentity`, `decideApproval`, `selectPayment`) with `requestId` correlation, 60,000-byte payload limit, and `body_encoding: "gzip"` response decoding.
-- Structured identity fields (`name`, `avatarStatic`, `avatarVideos.{idle,working,making_something}`) on `MuseIdentityEvent`, `online` on `MuseAgentStatusEvent`, and typed `hitl` (`MuseHitlApprovalEvent`) and `notification` (`MuseNotificationEvent`) events.
-- WWW GraphQL metadata queries (`getAiSubscriptionState`, `listWassProfiles`, `getWassBotProfile`, `getContactsMuseStatus` and their standalone `fetch*` helpers) with configurable `MUSE_GRAPHQL_DOC_IDS`.
+- Client-initiated `hatchMetadataSync` RPC support (`requestMetadata`, `bootstrap`, `fetchIdentity`, `decideApproval`, `selectPayment`, `executeIdea`) with `requestId` correlation, 60,000-byte payload limit, and `body_encoding: "gzip"` response decoding.
+- Full `MuseIdentityEvent` avatar variant map (`avatarVideos: Record<string, MuseMediaDescriptor>` preserving all server variants such as `connecting`, `idle`, `making_something`, `milestone_level_up`, `waiting_for_subagents`, `working`), media metadata fields (`sidecarBase64`, `seconds`, `description`, `contentHash`, `thumbnailJpegBase64`), `inlineWidgets` and `resources` on `MuseRichResponse`, `online` on `MuseAgentStatusEvent`, and typed events for all 7 `hatchMetadataSync` control events (`hitl`, `notification`, `activity`, `browserTask`, `ideas`).
+- WWW GraphQL metadata queries (`getAiSubscriptionState` including per-benefit `remainingCredits`, `listWassProfiles` including `tos`, `getWassBotProfile`, `getContactsMuseStatus`, `getVoiceOptions`, `getAiCommands`, `getAiControls`, `getWamoSubscriptionInfo`, `getGenAiPresets` and their standalone `fetch*` helpers) with configurable `MUSE_GRAPHQL_DOC_IDS`.
 
 ## [0.2.0] - 2026-12-18
 
