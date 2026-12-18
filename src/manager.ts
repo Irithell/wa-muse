@@ -9,9 +9,18 @@ import {
   selectActiveRootSecret,
 } from './crypto.js';
 import {
+  fetchAiSubscriptionState,
+  fetchContactsMuseStatus,
   fetchHatchLinkedStatus,
+  fetchWassBotProfile,
+  fetchWassProfiles,
+  type AiSubscriptionState,
+  type ContactMuseStatus,
+  type ContactMuseStatusInput,
   type HatchLinkedStatus,
   type MuseGraphqlDocIds,
+  type WassBotProfile,
+  type WassProductType,
   type WwwGraphqlOptions,
 } from './graphql.js';
 import type {
@@ -660,16 +669,61 @@ export class MuseManager extends EventEmitter {
     return waitPromise;
   }
 
-  async getLinkedStatus(options: WwwGraphqlOptions = {}): Promise<HatchLinkedStatus> {
-    this.assertNotDestroyed();
-    return fetchHatchLinkedStatus(this.host, this.store, {
+  private mergeGraphqlOptions(options: WwwGraphqlOptions = {}): WwwGraphqlOptions {
+    return {
       ...this.defaultGraphqlOptions,
       ...options,
       docIds: {
         ...this.defaultGraphqlOptions.docIds,
         ...options.docIds,
       },
-    });
+    };
+  }
+
+  async getLinkedStatus(options: WwwGraphqlOptions = {}): Promise<HatchLinkedStatus> {
+    this.assertNotDestroyed();
+    return fetchHatchLinkedStatus(this.host, this.store, this.mergeGraphqlOptions(options));
+  }
+
+  async getAiSubscriptionState(options: WwwGraphqlOptions = {}): Promise<AiSubscriptionState> {
+    this.assertNotDestroyed();
+    return fetchAiSubscriptionState(this.host, this.store, this.mergeGraphqlOptions(options));
+  }
+
+  async listWassProfiles(
+    product?: WassProductType,
+    options: WwwGraphqlOptions = {},
+  ): Promise<WassBotProfile[]> {
+    this.assertNotDestroyed();
+    return fetchWassProfiles(this.host, this.store, product, this.mergeGraphqlOptions(options));
+  }
+
+  async getWassBotProfile(
+    botFbid: string,
+    groupJid?: string,
+    options: WwwGraphqlOptions = {},
+  ): Promise<WassBotProfile | null> {
+    this.assertNotDestroyed();
+    return fetchWassBotProfile(
+      this.host,
+      this.store,
+      botFbid,
+      groupJid,
+      this.mergeGraphqlOptions(options),
+    );
+  }
+
+  async getContactsMuseStatus(
+    contacts: ContactMuseStatusInput[],
+    options: WwwGraphqlOptions = {},
+  ): Promise<ContactMuseStatus[]> {
+    this.assertNotDestroyed();
+    return fetchContactsMuseStatus(
+      this.host,
+      this.store,
+      contacts,
+      this.mergeGraphqlOptions(options),
+    );
   }
 
   private async buildOutboundPayload(

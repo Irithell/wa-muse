@@ -25,13 +25,23 @@ export { createBaileysMuseHost } from './baileys-host.js';
 
 export {
   executeWwwGraphql,
+  fetchAiSubscriptionState,
   fetchCanonicalAccessToken,
+  fetchContactsMuseStatus,
   fetchHatchLinkedStatus,
+  fetchWassBotProfile,
+  fetchWassProfiles,
   invalidateCanonicalToken,
   MUSE_GRAPHQL_DOC_IDS,
+  type AiBenefitBalance,
+  type AiSubscriptionState,
   type CanonicalTokenOptions,
+  type ContactMuseStatus,
+  type ContactMuseStatusInput,
   type HatchLinkedStatus,
   type MuseGraphqlDocIds,
+  type WassBotProfile,
+  type WassProductType,
   type WwwGraphqlOptions,
   type WwwGraphqlResponse,
 } from './graphql.js';

@@ -7,12 +7,18 @@ export interface MuseGraphqlDocIds {
   WWWTradeNonceForAccessTokens: string;
   HatchLinkedStatusGetQuery: string;
   WassAccountListProfilesQuery: string;
+  WassBotProfileQuery: string;
+  AiSubscriptionStateQuery: string;
+  HatchContactsMuseStatusQuery: string;
 }
 
 export const MUSE_GRAPHQL_DOC_IDS: Readonly<MuseGraphqlDocIds> = {
   WWWTradeNonceForAccessTokens: '24184092467936760',
   HatchLinkedStatusGetQuery: '28917918717862164',
   WassAccountListProfilesQuery: '39354589990852193',
+  WassBotProfileQuery: '39532700399676520',
+  AiSubscriptionStateQuery: '27296789283296819',
+  HatchContactsMuseStatusQuery: '29195518256787308',
 };
 
 export interface WwwGraphqlOptions {
@@ -46,6 +52,51 @@ export interface HatchLinkedStatus {
   abraLinked?: string;
   vmType?: string;
   vmState?: string;
+  raw: Record<string, unknown>;
+}
+
+export interface AiBenefitBalance {
+  benefitType?: string;
+  refreshDate?: number;
+  raw: Record<string, unknown>;
+}
+
+export interface AiSubscriptionState {
+  remainingCredits?: number;
+  refreshCreditsDate?: number;
+  tierFriendlyName?: string;
+  nextTierFriendlyName?: string;
+  subscriptionStartTime?: number;
+  isSubscribed: boolean;
+  isSubscribedToAiBenefit: boolean;
+  subscribedTier?: string;
+  affordableBenefits: string[];
+  benefitBalances: AiBenefitBalance[];
+  raw: Record<string, unknown>;
+}
+
+export type WassProductType = 'MUSE' | 'THIRD_PARTY' | 'META_AI_THREAD' | 'WARP';
+
+export interface WassBotProfile {
+  botFbid: string;
+  profilePicThumbUrl?: string;
+  profilePicFullUrl?: string;
+  isDeprecated: boolean;
+  hcaEntrypointId?: string;
+  generatedEmoji?: string;
+  raw: Record<string, unknown>;
+}
+
+export interface ContactMuseStatusInput {
+  recipientLid: string;
+  trustedContactToken?: string;
+}
+
+export interface ContactMuseStatus {
+  recipientLid: string;
+  hasMuse: boolean;
+  inviteProofBase64?: string;
+  connectionState?: string;
   raw: Record<string, unknown>;
 }
 
@@ -362,33 +413,70 @@ export async function executeWwwGraphql(
   };
 }
 
-export async function fetchHatchLinkedStatus(
+async function executeAuthenticatedWwwGraphql(
   host: MuseHost,
   store: MuseKeyStore,
+  operationName: string,
+  docId: string,
+  variables: Record<string, unknown>,
   options: WwwGraphqlOptions = {},
-): Promise<HatchLinkedStatus> {
+): Promise<Record<string, unknown>> {
   const token = await fetchCanonicalAccessToken(host, store, {
     docId: options.docIds?.WWWTradeNonceForAccessTokens,
     ttlMs: options.tokenTtlMs,
   });
-  const linkedDocId =
-    options.docIds?.HatchLinkedStatusGetQuery ?? MUSE_GRAPHQL_DOC_IDS.HatchLinkedStatusGetQuery;
-  const res = await executeWwwGraphql(token.accessToken, linkedDocId, {}, options);
+  const res = await executeWwwGraphql(token.accessToken, docId, variables, options);
 
   if (!res.ok || !res.data) {
     if (isGraphqlAuthFailure(res)) {
       await invalidateCanonicalToken(store, resolveCanonicalStoreKey(host));
     }
     throw new Error(
-      `HatchLinkedStatusGetQuery failed (HTTP ${res.httpStatus}): ${JSON.stringify(res.errors ?? [])}`,
+      `${operationName} failed (HTTP ${res.httpStatus}): ${JSON.stringify(res.errors ?? [])}`,
     );
   }
+  return res.data;
+}
 
-  const root = Object.values(res.data).find(
+function parseWassProfileRecord(raw: Record<string, unknown>): WassBotProfile {
+  return {
+    botFbid: typeof raw.bot_fbid === 'string' ? raw.bot_fbid : '',
+    profilePicThumbUrl:
+      typeof raw.profile_pic_thumb_url === 'string' ? raw.profile_pic_thumb_url : undefined,
+    profilePicFullUrl:
+      typeof raw.profile_pic_full_url === 'string' ? raw.profile_pic_full_url : undefined,
+    isDeprecated: Boolean(raw.is_deprecated),
+    hcaEntrypointId:
+      typeof raw.hca_entrypoint_id === 'string' ? raw.hca_entrypoint_id : undefined,
+    generatedEmoji: typeof raw.generated_emoji === 'string' ? raw.generated_emoji : undefined,
+    raw,
+  };
+}
+
+export async function fetchHatchLinkedStatus(
+  host: MuseHost,
+  store: MuseKeyStore,
+  options: WwwGraphqlOptions = {},
+): Promise<HatchLinkedStatus> {
+  const linkedDocId =
+    options.docIds?.HatchLinkedStatusGetQuery ?? MUSE_GRAPHQL_DOC_IDS.HatchLinkedStatusGetQuery;
+  const data = await executeAuthenticatedWwwGraphql(
+    host,
+    store,
+    'HatchLinkedStatusGetQuery',
+    linkedDocId,
+    {},
+    options,
+  );
+
+  const root = Object.values(data).find(
     (value): value is Record<string, unknown> =>
       value !== null && typeof value === 'object' && !Array.isArray(value),
   );
-  const raw = root ?? res.data;
+  const raw =
+    root && root.linked_status !== null && typeof root.linked_status === 'object' && !Array.isArray(root.linked_status)
+      ? (root.linked_status as Record<string, unknown>)
+      : (root ?? data);
   const vmInfo =
     raw.vm_info !== null && typeof raw.vm_info === 'object' && !Array.isArray(raw.vm_info)
       ? (raw.vm_info as Record<string, unknown>)
@@ -405,4 +493,170 @@ export async function fetchHatchLinkedStatus(
     vmState: typeof vmInfo?.vm_state === 'string' ? vmInfo.vm_state : undefined,
     raw,
   };
+}
+
+/** Fetches the account's AI subscription tier, remaining credits, refresh date, and benefit balances (`AiSubscriptionStateQuery`). */
+export async function fetchAiSubscriptionState(
+  host: MuseHost,
+  store: MuseKeyStore,
+  options: WwwGraphqlOptions = {},
+): Promise<AiSubscriptionState> {
+  const docId =
+    options.docIds?.AiSubscriptionStateQuery ?? MUSE_GRAPHQL_DOC_IDS.AiSubscriptionStateQuery;
+  const data = await executeAuthenticatedWwwGraphql(
+    host,
+    store,
+    'AiSubscriptionStateQuery',
+    docId,
+    { include_benefit_balances: true },
+    options,
+  );
+
+  const root = Object.values(data).find(
+    (value): value is Record<string, unknown> =>
+      value !== null && typeof value === 'object' && !Array.isArray(value),
+  );
+  const raw = root ?? data;
+  const affordableBenefits = Array.isArray(raw.affordable_benefits_v2)
+    ? raw.affordable_benefits_v2.filter((item): item is string => typeof item === 'string')
+    : [];
+  const benefitBalances: AiBenefitBalance[] = Array.isArray(raw.benefit_balances)
+    ? raw.benefit_balances
+        .filter(
+          (item): item is Record<string, unknown> =>
+            item !== null && typeof item === 'object' && !Array.isArray(item),
+        )
+        .map((item) => ({
+          benefitType: typeof item.benefit_type === 'string' ? item.benefit_type : undefined,
+          refreshDate: typeof item.refresh_date === 'number' ? item.refresh_date : undefined,
+          raw: item,
+        }))
+    : [];
+
+  return {
+    remainingCredits: typeof raw.remaining_credits === 'number' ? raw.remaining_credits : undefined,
+    refreshCreditsDate:
+      typeof raw.refresh_credits_date === 'number' ? raw.refresh_credits_date : undefined,
+    tierFriendlyName:
+      typeof raw.subscription_tier_friendly_name === 'string'
+        ? raw.subscription_tier_friendly_name
+        : undefined,
+    nextTierFriendlyName:
+      typeof raw.next_ai_subscription_tier_friendly_name === 'string'
+        ? raw.next_ai_subscription_tier_friendly_name
+        : undefined,
+    subscriptionStartTime:
+      typeof raw.subscription_start_time === 'number' ? raw.subscription_start_time : undefined,
+    isSubscribed: Boolean(raw.is_subscribed),
+    isSubscribedToAiBenefit: Boolean(raw.is_subscribed_to_ai_benefit),
+    subscribedTier: typeof raw.subscribed_tier === 'string' ? raw.subscribed_tier : undefined,
+    affordableBenefits,
+    benefitBalances,
+    raw,
+  };
+}
+
+/** Lists WASS bot profiles linked to the account (`WassAccountListProfilesQuery`). */
+export async function fetchWassProfiles(
+  host: MuseHost,
+  store: MuseKeyStore,
+  product?: WassProductType,
+  options: WwwGraphqlOptions = {},
+): Promise<WassBotProfile[]> {
+  const docId =
+    options.docIds?.WassAccountListProfilesQuery ??
+    MUSE_GRAPHQL_DOC_IDS.WassAccountListProfilesQuery;
+  const variables: Record<string, unknown> = product ? { product } : {};
+  const data = await executeAuthenticatedWwwGraphql(
+    host,
+    store,
+    'WassAccountListProfilesQuery',
+    docId,
+    variables,
+    options,
+  );
+
+  const list = Object.values(data).find((value): value is unknown[] => Array.isArray(value)) ?? [];
+  return list
+    .filter(
+      (item): item is Record<string, unknown> =>
+        item !== null && typeof item === 'object' && !Array.isArray(item),
+    )
+    .map(parseWassProfileRecord);
+}
+
+/** Fetches a single WASS bot profile by `bot_fbid` (`WassBotProfileQuery`). */
+export async function fetchWassBotProfile(
+  host: MuseHost,
+  store: MuseKeyStore,
+  botFbid: string,
+  groupJid?: string,
+  options: WwwGraphqlOptions = {},
+): Promise<WassBotProfile | null> {
+  const docId =
+    options.docIds?.WassBotProfileQuery ?? MUSE_GRAPHQL_DOC_IDS.WassBotProfileQuery;
+  const variables: Record<string, unknown> = groupJid
+    ? { bot_fbid: botFbid, group_jid: groupJid }
+    : { bot_fbid: botFbid };
+  const data = await executeAuthenticatedWwwGraphql(
+    host,
+    store,
+    'WassBotProfileQuery',
+    docId,
+    variables,
+    options,
+  );
+
+  const root = Object.values(data).find(
+    (value): value is Record<string, unknown> =>
+      value !== null && typeof value === 'object' && !Array.isArray(value),
+  );
+  return root ? parseWassProfileRecord(root) : null;
+}
+
+/** Checks Muse availability and connection state for up to 500 WhatsApp contacts (`HatchContactsMuseStatusQuery`). */
+export async function fetchContactsMuseStatus(
+  host: MuseHost,
+  store: MuseKeyStore,
+  contacts: ContactMuseStatusInput[],
+  options: WwwGraphqlOptions = {},
+): Promise<ContactMuseStatus[]> {
+  if (contacts.length === 0) {
+    return [];
+  }
+  if (contacts.length > 500) {
+    throw new Error(`HatchContactsMuseStatusQuery accepts at most 500 contacts, got ${contacts.length}`);
+  }
+
+  const docId =
+    options.docIds?.HatchContactsMuseStatusQuery ??
+    MUSE_GRAPHQL_DOC_IDS.HatchContactsMuseStatusQuery;
+  const payload = contacts.map((item) => ({
+    recipient_lid: item.recipientLid,
+    ...(item.trustedContactToken ? { trusted_contact_token: item.trustedContactToken } : {}),
+  }));
+  const data = await executeAuthenticatedWwwGraphql(
+    host,
+    store,
+    'HatchContactsMuseStatusQuery',
+    docId,
+    { contacts: payload },
+    options,
+  );
+
+  const list = Object.values(data).find((value): value is unknown[] => Array.isArray(value)) ?? [];
+  return list
+    .filter(
+      (item): item is Record<string, unknown> =>
+        item !== null && typeof item === 'object' && !Array.isArray(item),
+    )
+    .map((item) => ({
+      recipientLid: typeof item.recipient_lid === 'string' ? item.recipient_lid : '',
+      hasMuse: Boolean(item.has_muse),
+      inviteProofBase64:
+        typeof item.invite_proof_b64 === 'string' ? item.invite_proof_b64 : undefined,
+      connectionState:
+        typeof item.connection_state === 'string' ? item.connection_state : undefined,
+      raw: item,
+    }));
 }
