@@ -10,7 +10,12 @@ import type {
   MuseHost,
   StanzaAckEvent,
 } from '../src/host.js';
-import { createMuseManager } from '../src/manager.js';
+import {
+  createMuseManager,
+  type MuseEditMode,
+  type MuseMessage,
+  type MuseMessageContent,
+} from '../src/manager.js';
 import { createMemoryMuseKeyStore, type WasaRootSecretRecord } from '../src/store.js';
 
 function createFakeHost() {
@@ -629,5 +634,195 @@ describe('manager', () => {
     museA.destroy();
     museB.destroy();
     museC.destroy();
+  });
+
+  it('emits Baileys-style muse.ev events in parallel with legacy events and streams via askStream()', async () => {
+    const fake = createFakeHost();
+    const store = createMemoryMuseKeyStore();
+    await store.set({ 'wasa-root-secret': { default: rootRecord } });
+    const muse = createMuseManager(fake.host, { store });
+
+    const upserts: MuseMessage[] = [];
+    const updates: MuseMessage[] = [];
+    const legacyMessages: string[] = [];
+    const legacyStreams: string[] = [];
+    const agentStatuses: string[] = [];
+    const agentIdentities: number[] = [];
+    const connUpdates: boolean[] = [];
+
+    muse.ev.on('messages.upsert', ({ messages, type }) => {
+      assert.equal(type, 'notify');
+      upserts.push(...messages);
+    });
+    muse.ev.on('messages.update', (msgs) => {
+      updates.push(...msgs);
+    });
+    muse.ev.on('agent.status', (evt) => {
+      agentStatuses.push(evt.activityCode);
+    });
+    muse.ev.on('agent.identity', (evt) => {
+      agentIdentities.push(evt.media.length);
+    });
+    muse.ev.on('connection.update', ({ connected }) => {
+      connUpdates.push(connected);
+    });
+
+    muse.on('message', (msg) => {
+      const mode: MuseEditMode = msg.editMode;
+      assert.ok(mode === 'last' || mode === 'full');
+      legacyMessages.push(msg.text);
+    });
+    muse.on('stream', (msg) => {
+      legacyStreams.push(msg.text);
+    });
+
+    const content: MuseMessageContent = { text: 'direct sendMessage' };
+    const sent = await muse.sendMessage(content);
+    assert.equal(sent.botJid, botJid);
+
+    const streamed: MuseMessage[] = [];
+    const streamTask = (async () => {
+      for await (const chunk of muse.askStream('tell me a story', { timeoutMs: 5_000 })) {
+        streamed.push(chunk);
+      }
+    })();
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const statusProto = proto.Message.encode({
+      protocolMessage: {
+        type: proto.Message.ProtocolMessage.Type.AI_METADATA_OPERATION,
+        aiMetadataOperation: {
+          hatchMetadataSync: {
+            data: Buffer.from(
+              JSON.stringify({
+                version: 1,
+                type: 'event',
+                payload: {
+                  event: 'agent.status',
+                  payload: { activity_code: 'thinking', activity_text: 'Thinking' },
+                },
+              }),
+              'utf8',
+            ),
+          },
+        },
+      },
+    }).finish();
+    await fake.emitMsmsg({
+      stanzaId: 'EV_STATUS',
+      from: botJid,
+      editMode: '',
+      editTargetId: '',
+      encBytes: encryptMsmsgPayload({
+        rootSecret,
+        stanzaId: 'EV_STATUS',
+        senderLidJid: selfLid,
+        botJid,
+        plaintext: statusProto,
+      }),
+    });
+
+    const identityProto = proto.Message.encode({
+      protocolMessage: {
+        type: proto.Message.ProtocolMessage.Type.AI_METADATA_OPERATION,
+        aiMetadataOperation: {
+          hatchMetadataSync: {
+            data: Buffer.from(
+              JSON.stringify({
+                version: 1,
+                type: 'event',
+                payload: {
+                  event: 'identity.updated',
+                  payload: {
+                    avatar: {
+                      secure_image: {
+                        direct_path: '/v/t62/ev_avatar',
+                        media_key_b64: Buffer.alloc(32, 7).toString('base64'),
+                        mime_type: 'image/webp',
+                      },
+                    },
+                  },
+                },
+              }),
+              'utf8',
+            ),
+          },
+        },
+      },
+    }).finish();
+    await fake.emitMsmsg({
+      stanzaId: 'EV_ID',
+      from: botJid,
+      editMode: '',
+      editTargetId: '',
+      encBytes: encryptMsmsgPayload({
+        rootSecret,
+        stanzaId: 'EV_ID',
+        senderLidJid: selfLid,
+        botJid,
+        plaintext: identityProto,
+      }),
+    });
+
+    const emitChunk = async (id: string, editMode: string, text: string): Promise<void> => {
+      const p = proto.Message.encode({
+        richResponseMessage: {
+          unifiedResponse: {
+            data: Buffer.from(
+              JSON.stringify({
+                response_id: 'resp-ev-1',
+                sections: [{ view_model: { primitive: { text } } }],
+              }),
+              'utf8',
+            ),
+          },
+        },
+      }).finish();
+      await fake.emitMsmsg({
+        stanzaId: id,
+        from: botJid,
+        editMode,
+        editTargetId: 'EV_C1',
+        encBytes: encryptMsmsgPayload({
+          rootSecret,
+          stanzaId: id,
+          senderLidJid: selfLid,
+          botJid,
+          plaintext: p,
+        }),
+      });
+    };
+
+    await emitChunk('EV_C1', 'first', 'Once');
+    await emitChunk('EV_C2', 'inner', 'Once upon');
+    await emitChunk('EV_C3', 'last', 'Once upon a time.');
+
+    await streamTask;
+
+    fake.emitConnection(true);
+    fake.emitConnection(false);
+
+    assert.deepEqual(
+      streamed.map((m) => [m.status, m.text, m.key.fromMe]),
+      [
+        ['streaming', 'Once', false],
+        ['streaming', 'Once upon', false],
+        ['final', 'Once upon a time.', false],
+      ],
+    );
+    assert.deepEqual(
+      updates.map((m) => m.text),
+      legacyStreams,
+    );
+    assert.deepEqual(
+      upserts.map((m) => m.text),
+      legacyMessages,
+    );
+    assert.deepEqual(agentStatuses, ['thinking']);
+    assert.deepEqual(agentIdentities, [1]);
+    assert.deepEqual(connUpdates, [true, false]);
+
+    muse.destroy();
   });
 });
