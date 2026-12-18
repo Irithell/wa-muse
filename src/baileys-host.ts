@@ -100,6 +100,7 @@ function toIncomingMsmsgStanza(node: BinaryNode): IncomingMsmsgStanza | null {
 
 export function createBaileysMuseHost(sock: WASocket): MuseHost {
   const { authState, signalRepository, ws } = sock;
+  let activeResyncCount = 0;
 
   return {
     ownLid(): string | undefined {
@@ -239,7 +240,12 @@ export function createBaileysMuseHost(sock: WASocket): MuseHost {
     },
 
     async resyncAppState(force = true): Promise<void> {
-      await sock.resyncAppState(ALL_WA_PATCH_NAMES, force);
+      activeResyncCount += 1;
+      try {
+        await sock.resyncAppState(ALL_WA_PATCH_NAMES, force);
+      } finally {
+        activeResyncCount -= 1;
+      }
     },
 
     async downloadMmsStream(request: MmsDownloadRequest): Promise<Readable> {
@@ -282,11 +288,21 @@ export function createBaileysMuseHost(sock: WASocket): MuseHost {
       };
     },
 
-    onSyncDRootSecret(handler: SyncDRootSecretHandler): () => void {
+    onSyncDRootSecret(
+      handler: SyncDRootSecretHandler,
+      onIgnored?: (record: WasaRootSecretRecord) => void,
+    ): () => void {
       installSyncDInterceptor();
-      syncDHandlers.add(handler);
+      const gatedHandler: SyncDRootSecretHandler = (record) => {
+        if (activeResyncCount <= 0) {
+          onIgnored?.(record);
+          return;
+        }
+        return handler(record);
+      };
+      syncDHandlers.add(gatedHandler);
       return () => {
-        syncDHandlers.delete(handler);
+        syncDHandlers.delete(gatedHandler);
         uninstallSyncDInterceptorIfIdle();
       };
     },

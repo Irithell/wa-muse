@@ -6,6 +6,7 @@ import {
   executeWwwGraphql,
   fetchCanonicalAccessToken,
   fetchHatchLinkedStatus,
+  invalidateCanonicalToken,
 } from '../src/graphql.js';
 import type { MuseBinaryNode, MuseHost } from '../src/host.js';
 import { createMemoryMuseKeyStore } from '../src/store.js';
@@ -135,5 +136,124 @@ describe('graphql', () => {
     const errRes = await executeWwwGraphql('CACHED_TOKEN', '123', {}, { fetch: errorFetch });
     assert.equal(errRes.ok, false);
     assert.equal(errRes.errors?.length, 1);
+  });
+
+  it('deduplicates concurrent fetchCanonicalAccessToken calls into a single MEX nonce exchange', async () => {
+    const store = createMemoryMuseKeyStore();
+    let queryCount = 0;
+
+    const host = createStubHost(async (node) => {
+      queryCount += 1;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const queryChild = Array.isArray(node.content) ? node.content[0] : undefined;
+      assert.ok(queryChild?.content instanceof Uint8Array);
+      const body = JSON.parse(Buffer.from(queryChild.content).toString('utf8')) as {
+        variables: { input: { client_pub_key: string } };
+      };
+      const pem = Buffer.from(body.variables.input.client_pub_key, 'base64').toString('utf8');
+
+      const aesKey = crypto.randomBytes(32);
+      const iv = crypto.randomBytes(12);
+      const innerPayload = JSON.stringify({
+        data: JSON.stringify({ access_token: 'EAAG_DEDUP_TOKEN', fbid: '100000000000009' }),
+      });
+
+      const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, iv);
+      const encrypted = Buffer.concat([cipher.update(innerPayload, 'utf8'), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      const encryptedAesKey = crypto.publicEncrypt(
+        {
+          key: pem,
+          padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+          oaepHash: 'sha1',
+        },
+        aesKey,
+      );
+
+      return {
+        tag: 'iq',
+        attrs: { type: 'result' },
+        content: [
+          {
+            tag: 'result',
+            attrs: {},
+            content: Buffer.from(
+              JSON.stringify({
+                data: {
+                  xwa2_www_trade_nonce: {
+                    key: encryptedAesKey.toString('base64'),
+                    data: encrypted.toString('base64'),
+                    tag: tag.toString('base64'),
+                    nonce: iv.toString('base64'),
+                  },
+                },
+              }),
+              'utf8',
+            ),
+          },
+        ],
+      };
+    });
+
+    const [a, b, c] = await Promise.all([
+      fetchCanonicalAccessToken(host, store),
+      fetchCanonicalAccessToken(host, store),
+      fetchCanonicalAccessToken(host, store),
+    ]);
+
+    assert.equal(queryCount, 1);
+    assert.equal(a.accessToken, 'EAAG_DEDUP_TOKEN');
+    assert.equal(b.accessToken, 'EAAG_DEDUP_TOKEN');
+    assert.equal(c.accessToken, 'EAAG_DEDUP_TOKEN');
+  });
+
+  it('invalidates cached canonical token on HTTP 401 without auto-retrying nonce exchange and respects TTL', async () => {
+    const store = createMemoryMuseKeyStore();
+    await store.set({
+      'canonical-token': {
+        '10000000000001@lid': {
+          accessToken: 'EXPIRED_OR_REVOKED',
+          obtainedAtMs: Date.now() - 10_000,
+        },
+      },
+    });
+
+    let mexCalls = 0;
+    const host = createStubHost(async () => {
+      mexCalls += 1;
+      throw new Error('MEX should not be retried automatically on 401');
+    });
+
+    const unauthorizedFetch: typeof globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: { message: 'Invalid token', code: 190 } }), {
+        status: 401,
+      });
+
+    await assert.rejects(
+      fetchHatchLinkedStatus(host, store, { fetch: unauthorizedFetch }),
+      /HTTP 401/,
+    );
+    assert.equal(mexCalls, 0);
+
+    const after401 = await store.get('canonical-token', ['10000000000001@lid']);
+    assert.equal(after401['10000000000001@lid'], undefined);
+
+    await store.set({
+      'canonical-token': {
+        '10000000000001@lid': {
+          accessToken: 'OLD_TOKEN',
+          obtainedAtMs: Date.now() - 60_000,
+        },
+      },
+    });
+    await assert.rejects(
+      fetchCanonicalAccessToken(host, store, { ttlMs: 1_000 }),
+      /MEX should not be retried/,
+    );
+    assert.equal(mexCalls, 1);
+
+    await invalidateCanonicalToken(store, '10000000000001@lid');
+    const afterManual = await store.get('canonical-token', ['10000000000001@lid']);
+    assert.equal(afterManual['10000000000001@lid'], undefined);
   });
 });

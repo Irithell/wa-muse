@@ -587,4 +587,47 @@ describe('manager', () => {
 
     muse.destroy();
   });
+
+  it('namespaces root secrets per account JID in a shared store and supports legacy default fallback', async () => {
+    const sharedStore = createMemoryMuseKeyStore();
+
+    const fakeA = createFakeHost();
+    fakeA.host.ownLid = () => '10000000000001@lid';
+    const fakeB = createFakeHost();
+    fakeB.host.ownLid = () => '20000000000002@lid';
+
+    const recordA: WasaRootSecretRecord = {
+      botJid: '1000000000000001@bot',
+      entries: [{ id: 'SEC_A', secret: new Uint8Array(32).fill(0x11), epoch: '1', status: 1 }],
+      updatedAtMs: Date.now(),
+    };
+    const recordB: WasaRootSecretRecord = {
+      botJid: '2000000000000002@bot',
+      entries: [{ id: 'SEC_B', secret: new Uint8Array(32).fill(0x22), epoch: '1', status: 1 }],
+      updatedAtMs: Date.now(),
+    };
+
+    const museA = createMuseManager(fakeA.host, { store: sharedStore });
+    const museB = createMuseManager(fakeB.host, { store: sharedStore });
+
+    await fakeA.emitSyncD(recordA);
+    await fakeB.emitSyncD(recordB);
+
+    const gotA = await museA.getRootSecret({ resyncIfMissing: false });
+    const gotB = await museB.getRootSecret({ resyncIfMissing: false });
+    assert.equal(gotA.botJid, recordA.botJid);
+    assert.equal(gotB.botJid, recordB.botJid);
+
+    const legacyStore = createMemoryMuseKeyStore();
+    await legacyStore.set({ 'wasa-root-secret': { default: recordA } });
+    const fakeC = createFakeHost();
+    fakeC.host.ownLid = () => '30000000000003@lid';
+    const museC = createMuseManager(fakeC.host, { store: legacyStore });
+    const migrated = await museC.getRootSecret({ resyncIfMissing: false });
+    assert.equal(migrated.botJid, recordA.botJid);
+
+    museA.destroy();
+    museB.destroy();
+    museC.destroy();
+  });
 });

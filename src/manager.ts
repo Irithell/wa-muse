@@ -51,7 +51,8 @@ export type MuseDropReason =
   | 'decrypt_failed'
   | 'no_payload'
   | 'unknown_control_event'
-  | 'parse_failed';
+  | 'parse_failed'
+  | 'syncd_outside_resync_window';
 
 export interface MuseDebugEvent {
   reason: MuseDropReason;
@@ -159,7 +160,15 @@ export class MuseManager extends EventEmitter {
     };
 
     this.disposers.push(
-      this.host.onSyncDRootSecret((record) => this.handleRootSecret(record)),
+      this.host.onSyncDRootSecret(
+        (record) => this.handleRootSecret(record),
+        (ignored) => {
+          this.emitDebug('syncd_outside_resync_window', { from: ignored.botJid }, () => ({
+            botJid: ignored.botJid,
+            entries: ignored.entries.length,
+          }));
+        },
+      ),
       this.host.onMsmsg((stanza) => this.handleIncomingMsmsg(stanza)),
       this.host.onReceipt((receipt) => {
         this.emit('receipt', receipt);
@@ -206,13 +215,26 @@ export class MuseManager extends EventEmitter {
     this.pendingWaiters.clear();
   }
 
+  private getAccountNamespace(): string {
+    return this.host.ownLid() ?? this.host.ownPn() ?? DEFAULT_ROOT_SECRET_KEY;
+  }
+
   private async handleRootSecret(record: WasaRootSecretRecord): Promise<void> {
     this.cachedRootSecret = record;
+    const ns = this.getAccountNamespace();
+    const updates: Record<string, WasaRootSecretRecord> =
+      ns === DEFAULT_ROOT_SECRET_KEY
+        ? {
+            [DEFAULT_ROOT_SECRET_KEY]: record,
+            [record.botJid]: record,
+          }
+        : {
+            [ns]: record,
+            [`${ns}:${record.botJid}`]: record,
+          };
+
     await this.store.set({
-      'wasa-root-secret': {
-        [DEFAULT_ROOT_SECRET_KEY]: record,
-        [record.botJid]: record,
-      },
+      'wasa-root-secret': updates,
     });
     this.emit('ready', record);
   }
@@ -222,10 +244,28 @@ export class MuseManager extends EventEmitter {
       return this.cachedRootSecret;
     }
 
-    const keys = botJid ? [botJid, DEFAULT_ROOT_SECRET_KEY] : [DEFAULT_ROOT_SECRET_KEY];
+    const ns = this.getAccountNamespace();
+    const keys: string[] = [];
+    if (ns !== DEFAULT_ROOT_SECRET_KEY) {
+      if (botJid) {
+        keys.push(`${ns}:${botJid}`);
+      }
+      keys.push(ns);
+    }
+    if (botJid) {
+      keys.push(botJid);
+    }
+    keys.push(DEFAULT_ROOT_SECRET_KEY);
+
     const stored = await this.store.get('wasa-root-secret', keys);
-    const found =
-      (botJid ? stored[botJid] : undefined) ?? stored[DEFAULT_ROOT_SECRET_KEY] ?? null;
+    let found: WasaRootSecretRecord | null = null;
+    for (const key of keys) {
+      const candidate = stored[key];
+      if (candidate) {
+        found = candidate;
+        break;
+      }
+    }
 
     if (found) {
       this.cachedRootSecret = found;

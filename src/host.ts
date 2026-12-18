@@ -62,7 +62,10 @@ export interface MuseHost {
   downloadMmsStream(request: MmsDownloadRequest): Promise<Readable>;
 
   onMsmsg(handler: (stanza: IncomingMsmsgStanza) => void | Promise<void>): () => void;
-  onSyncDRootSecret(handler: (record: WasaRootSecretRecord) => void | Promise<void>): () => void;
+  onSyncDRootSecret(
+    handler: (record: WasaRootSecretRecord) => void | Promise<void>,
+    onIgnored?: (record: WasaRootSecretRecord) => void,
+  ): () => void;
   onReceipt(handler: (receipt: StanzaAckEvent) => void): () => void;
   onConnectionChange(handler: (connected: boolean) => void): () => void;
 }
