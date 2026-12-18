@@ -80,6 +80,8 @@ export {
   type MuseGenericControlEvent,
   type MuseIdentityEvent,
   type MuseMediaDescriptor,
+  type MuseMediaKind,
+  type MuseMediaOrigin,
   type MuseRichResponse,
   type MuseUnknownControlEvent,
 } from './wire.js';

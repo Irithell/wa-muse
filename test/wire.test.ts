@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import zlib from 'node:zlib';
 import { describe, it } from 'node:test';
 import { proto } from 'baileys';
@@ -8,6 +11,21 @@ import {
   parseRichResponsePayload,
   sanitizeLogPayload,
 } from '../src/wire.js';
+
+function loadFixture<T>(filename: string): T {
+  const fullPath = path.resolve(import.meta.dirname, 'fixtures', filename);
+  return JSON.parse(fs.readFileSync(fullPath, 'utf8')) as T;
+}
+
+function encodeRichFixture(raw: Record<string, unknown>): Uint8Array {
+  return proto.Message.encode({
+    richResponseMessage: {
+      unifiedResponse: {
+        data: Buffer.from(JSON.stringify(raw), 'utf8'),
+      },
+    },
+  }).finish();
+}
 
 describe('wire', () => {
   const sampleMediaKey = new Uint8Array(32).fill(0x42);
@@ -98,6 +116,9 @@ describe('wire', () => {
     assert.equal(parsed.media[0]?.height, 768);
     assert.equal(parsed.media[0]?.filename, 'cat.webp');
     assert.equal(parsed.media[0]?.url, undefined);
+    assert.equal(parsed.media[0]?.kind, 'generated');
+    assert.equal(parsed.media[0]?.origin, 'file_metadata');
+    assert.equal(parsed.media[0]?.id, Buffer.from(sampleSha).toString('hex'));
   });
 
   it('decodes gzip-compressed unifiedResponse.gzipData', () => {
@@ -188,6 +209,12 @@ describe('wire', () => {
     assert.equal(identityEvt.kind, 'identity.updated');
     assert.equal(identityEvt.media.length, 1);
     assert.equal(identityEvt.media[0]?.mediaType, 'sticker');
+    assert.equal(identityEvt.media[0]?.kind, 'avatar');
+    assert.equal(identityEvt.media[0]?.origin, 'identity');
+    assert.equal(
+      identityEvt.media[0]?.id,
+      crypto.createHash('sha256').update('/o1/v/t24/f2/m234/avatar', 'utf8').digest('hex'),
+    );
     assert.equal(identityEvt.media[0]?.url, 'https://mmg.whatsapp.net/o1/v/t24/f2/m234/avatar');
 
     const bootstrapEvt = parseControlEventPayload(
@@ -250,5 +277,81 @@ describe('wire', () => {
     const nested = sanitized.nested as Record<string, unknown>;
     assert.match(String(nested.media_key_b64), /^<redacted:/);
     assert.equal(nested.safe, 'ok');
+  });
+
+  it('prefers jarvis_envelope.file_metadata as generated and excludes card avatars', () => {
+    const fixture = loadFixture<Record<string, unknown>>('card-with-avatar.json');
+    const parsed = parseRichResponsePayload(encodeRichFixture(fixture));
+
+    assert.ok(parsed);
+    assert.equal(parsed.media.length, 1);
+    assert.equal(parsed.media[0]?.kind, 'generated');
+    assert.equal(parsed.media[0]?.origin, 'file_metadata');
+    assert.equal(parsed.media[0]?.filename, 'card_asset.png');
+    assert.equal(
+      parsed.media[0]?.directPath,
+      '/v/t62.7118-24/fixture_card_generated.enc?ccb=11-4&oh=01_fixture&oe=69FFFFFF',
+    );
+  });
+
+  it('does not propagate parent filename/mimeType/fileLength into nested direct_path media during fallback scan', () => {
+    const fixture = loadFixture<Record<string, unknown>>('card-with-avatar.json');
+    const withoutFileMetadata = { ...fixture, passthrough_payload: undefined };
+    const parsed = parseRichResponsePayload(encodeRichFixture(withoutFileMetadata));
+
+    assert.ok(parsed);
+    assert.equal(parsed.media.length, 1);
+    const avatar = parsed.media[0];
+    assert.ok(avatar);
+    assert.equal(avatar.kind, 'unknown');
+    assert.equal(avatar.origin, 'scan');
+    assert.equal(avatar.filename, undefined);
+    assert.equal(avatar.fileLength, undefined);
+    assert.equal(avatar.mimeType, 'application/octet-stream');
+  });
+
+  it('deduplicates media by deterministic id across chunks and repeated identity.updated events', () => {
+    const chunks = loadFixture<Array<{ editMode: string; payload: Record<string, unknown> }>>(
+      'stream-chunks.json',
+    );
+    const parsedChunks = chunks.map((chunk) => parseRichResponsePayload(encodeRichFixture(chunk.payload)));
+    assert.equal(parsedChunks.length, 3);
+
+    const firstId = parsedChunks[0]?.media[0]?.id;
+    const lastId = parsedChunks[2]?.media[0]?.id;
+    assert.ok(firstId);
+    assert.equal(firstId, lastId);
+
+    const duplicatedScan = extractEmbeddedMedia([
+      chunks[0]?.payload,
+      chunks[1]?.payload,
+      chunks[2]?.payload,
+    ]);
+    assert.equal(duplicatedScan.length, 1);
+    assert.equal(duplicatedScan[0]?.id, firstId);
+
+    const identityFixture = loadFixture<Record<string, unknown>>('identity-updated.json');
+    const encodeIdentity = (): Uint8Array =>
+      proto.Message.encode({
+        protocolMessage: {
+          type: proto.Message.ProtocolMessage.Type.AI_METADATA_OPERATION,
+          aiMetadataOperation: {
+            hatchMetadataSync: {
+              data: Buffer.from(JSON.stringify(identityFixture), 'utf8'),
+            },
+          },
+        },
+      }).finish();
+
+    const evt1 = parseControlEventPayload(encodeIdentity());
+    const evt2 = parseControlEventPayload(encodeIdentity());
+    assert.ok(evt1 && evt1.kind === 'identity.updated');
+    assert.ok(evt2 && evt2.kind === 'identity.updated');
+    assert.equal(evt1.media.length, 2);
+    assert.deepEqual(
+      evt1.media.map((m) => ({ id: m.id, kind: m.kind, origin: m.origin })),
+      evt2.media.map((m) => ({ id: m.id, kind: m.kind, origin: m.origin })),
+    );
+    assert.ok(evt1.media.every((m) => m.kind === 'avatar' && m.origin === 'identity'));
   });
 });

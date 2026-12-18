@@ -32,6 +32,9 @@ describe('media', () => {
     const content = new Uint8Array(Buffer.from('decrypted image bytes', 'utf8'));
     const sha256 = new Uint8Array(crypto.createHash('sha256').update(content).digest());
     const descriptor: MuseMediaDescriptor = {
+      id: Buffer.from(sha256).toString('hex'),
+      kind: 'generated',
+      origin: 'file_metadata',
       directPath: '/o1/v/t24/f2/m231/test',
       mediaKey: new Uint8Array(32).fill(1),
       mimeType: 'image/jpeg',
@@ -46,6 +49,9 @@ describe('media', () => {
   it('rejects decrypted media when SHA-256 does not match unless verifyHash is false', async () => {
     const content = new Uint8Array(Buffer.from('corrupted bytes', 'utf8'));
     const descriptor: MuseMediaDescriptor = {
+      id: 'ff'.repeat(32),
+      kind: 'generated',
+      origin: 'file_metadata',
       directPath: '/o1/v/t24/f2/m231/test',
       mediaKey: new Uint8Array(32).fill(1),
       mimeType: 'image/jpeg',

@@ -2,6 +2,7 @@
   {
     "editMode": "first",
     "payload": {
+      "response_id": "resp_fixture_stream_001",
       "sections": [
         {
           "view_model": {
@@ -23,6 +24,7 @@
   {
     "editMode": "inner",
     "payload": {
+      "response_id": "resp_fixture_stream_001",
       "sections": [
         {
           "view_model": {
@@ -44,6 +46,7 @@
   {
     "editMode": "last",
     "payload": {
+      "response_id": "resp_fixture_stream_001",
       "sections": [
         {
           "view_model": {
