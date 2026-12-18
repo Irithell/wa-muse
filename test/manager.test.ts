@@ -6,6 +6,7 @@ import { proto, unpadRandomMax16 } from 'baileys';
 import { decryptWasaMessage, encryptMsmsgPayload } from '../src/crypto.js';
 import type {
   IncomingMsmsgStanza,
+  MmsUploadRequest,
   MuseBinaryNode,
   MuseHost,
   StanzaAckEvent,
@@ -27,6 +28,7 @@ function createFakeHost() {
 
   const sentNodes: MuseBinaryNode[] = [];
   const encryptedCalls: Array<{ jid: string; plaintext: Uint8Array }> = [];
+  const uploadCalls: MmsUploadRequest[] = [];
   let resyncCalls = 0;
 
   const host: MuseHost = {
@@ -57,6 +59,18 @@ function createFakeHost() {
     },
     downloadMms: async () => new Uint8Array([1, 2, 3]),
     downloadMmsStream: async () => Readable.from([Buffer.from([1, 2, 3])]),
+    uploadMms: async (request) => {
+      uploadCalls.push(request);
+      return {
+        mediaUrl: `https://mmg.whatsapp.net/o1/v/t24/${request.mediaType}`,
+        directPath: `/o1/v/t24/${request.mediaType}`,
+        mediaKey: new Uint8Array(32).fill(0x31),
+        fileSha256: new Uint8Array(32).fill(0x32),
+        fileEncSha256: new Uint8Array(32).fill(0x33),
+        fileLength: request.bytes.length,
+        mediaKeyTimestamp: 1700000000,
+      };
+    },
     onMsmsg: (handler) => {
       msmsgHandler = handler;
       return () => {
@@ -87,6 +101,7 @@ function createFakeHost() {
     host,
     sentNodes,
     encryptedCalls,
+    uploadCalls,
     getResyncCalls: () => resyncCalls,
     emitSyncD: (record: WasaRootSecretRecord) => syncDHandler?.(record),
     emitMsmsg: (stanza: IncomingMsmsgStanza) => msmsgHandler?.(stanza),
@@ -822,6 +837,89 @@ describe('manager', () => {
     assert.deepEqual(agentStatuses, ['thinking']);
     assert.deepEqual(agentIdentities, [1]);
     assert.deepEqual(connUpdates, [true, false]);
+
+    muse.destroy();
+  });
+
+  it('uploads and sends outbound image, document, audio/ptt, and video wrapped in WASA and deviceSentMessage', async () => {
+    const fake = createFakeHost();
+    const store = createMemoryMuseKeyStore();
+    await store.set({ 'wasa-root-secret': { default: rootRecord } });
+    const muse = createMuseManager(fake.host, { store });
+
+    await muse.sendMessage({
+      image: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02]),
+      mimetype: 'image/png',
+      caption: 'describe this',
+      width: 64,
+      height: 64,
+    });
+
+    await muse.sendMessage({
+      document: new Uint8Array(Buffer.from('secret-doc-content', 'utf8')),
+      mimetype: 'text/plain',
+      fileName: 'note.txt',
+      caption: 'read this',
+    });
+
+    await muse.sendMessage({
+      audio: new Uint8Array([0x4f, 0x67, 0x67, 0x53]),
+      ptt: true,
+      seconds: 3,
+    });
+
+    await muse.sendMessage({
+      video: new Uint8Array([0x00, 0x00, 0x00, 0x18]),
+      caption: 'clip',
+      seconds: 5,
+    });
+
+    assert.deepEqual(
+      fake.uploadCalls.map((u) => u.mediaType),
+      ['image', 'document', 'ptt', 'video'],
+    );
+    assert.equal(fake.sentNodes.length, 4);
+    for (const node of fake.sentNodes) {
+      assert.equal(node.attrs.type, 'media');
+    }
+
+    const firstBotCall = fake.encryptedCalls[0];
+    const firstOwnCall = fake.encryptedCalls[1];
+    assert.ok(firstBotCall && firstOwnCall);
+    assert.equal(firstBotCall.jid, botJid);
+    assert.equal(firstOwnCall.jid, selfLid);
+
+    const botOuter = proto.Message.decode(unpadRandomMax16(firstBotCall.plaintext));
+    assert.ok(botOuter.secretEncryptedMessage?.encIv);
+    assert.ok(botOuter.secretEncryptedMessage?.encPayload);
+
+    const innerBytes = decryptWasaMessage({
+      rootSecret,
+      stanzaId: fake.sentNodes[0]!.attrs.id!,
+      senderLidJid: selfLid,
+      botJid,
+      encIv: botOuter.secretEncryptedMessage.encIv,
+      encPayload: botOuter.secretEncryptedMessage.encPayload,
+    });
+    const innerMsg = proto.Message.decode(innerBytes);
+    assert.equal(innerMsg.imageMessage?.mimetype, 'image/png');
+    assert.equal(innerMsg.imageMessage?.caption, 'describe this');
+    assert.equal(innerMsg.imageMessage?.directPath, '/o1/v/t24/image');
+    assert.ok(innerMsg.messageContextInfo?.botMetadata?.capabilityMetadata?.capabilities?.length);
+
+    const ownOuter = proto.Message.decode(unpadRandomMax16(firstOwnCall.plaintext));
+    assert.equal(ownOuter.deviceSentMessage?.destinationJid, botJid);
+    assert.equal(ownOuter.deviceSentMessage?.message?.imageMessage?.caption, 'describe this');
+    assert.equal(ownOuter.secretEncryptedMessage, null);
+
+    await assert.rejects(
+      muse.sendMessage({
+        document: new Uint8Array([1, 2, 3]),
+        mimetype: 'application/vnd.android.package-archive',
+        fileName: 'bad.apk',
+      }),
+      /is blocked/,
+    );
 
     muse.destroy();
   });

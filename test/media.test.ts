@@ -10,6 +10,8 @@ import {
   downloadMuseMedia,
   downloadMuseMediaStream,
   downloadMuseMediaToFile,
+  validateMmsUploadResult,
+  validateOutboundMedia,
 } from '../src/media.js';
 import type { MuseMediaDescriptor } from '../src/wire.js';
 
@@ -42,6 +44,15 @@ function createMediaStubHost(
       onDownloadCall?.();
       return streamFactory();
     },
+    uploadMms: async () => ({
+      mediaUrl: 'https://mmg.whatsapp.net/o1/v/t24/stub',
+      directPath: '/o1/v/t24/stub',
+      mediaKey: new Uint8Array(32).fill(1),
+      fileSha256: new Uint8Array(32).fill(2),
+      fileEncSha256: new Uint8Array(32).fill(3),
+      fileLength: 10,
+      mediaKeyTimestamp: 1700000000,
+    }),
     onMsmsg: () => () => {},
     onSyncDRootSecret: () => () => {},
     onReceipt: () => () => {},
@@ -186,5 +197,41 @@ describe('media', () => {
     } finally {
       await fs.promises.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('validates outbound media bytes, size limits, blocked executable MIME types, and upload metadata', () => {
+    assert.throws(() => validateOutboundMedia(new Uint8Array(), 'image/png'), /must not be empty/);
+    assert.throws(
+      () => validateOutboundMedia(new Uint8Array(100), 'image/png', 50),
+      /exceeds maxBytes limit/,
+    );
+    assert.throws(
+      () => validateOutboundMedia(new Uint8Array(10), 'application/vnd.android.package-archive'),
+      /is blocked/,
+    );
+    assert.throws(
+      () => validateOutboundMedia(new Uint8Array(10), 'application/x-sh; charset=utf-8'),
+      /is blocked/,
+    );
+    assert.doesNotThrow(() => validateOutboundMedia(new Uint8Array(10), 'text/plain'));
+
+    const validUpload = {
+      mediaUrl: 'https://mmg.whatsapp.net/o1/v/t24/ok',
+      directPath: '/o1/v/t24/ok',
+      mediaKey: new Uint8Array(32).fill(1),
+      fileSha256: new Uint8Array(32).fill(2),
+      fileEncSha256: new Uint8Array(32).fill(3),
+      fileLength: 10,
+      mediaKeyTimestamp: 1700000000,
+    };
+    assert.doesNotThrow(() => validateMmsUploadResult(validUpload));
+    assert.throws(
+      () => validateMmsUploadResult({ ...validUpload, directPath: 'invalid-no-slash' }),
+      /directPath/,
+    );
+    assert.throws(
+      () => validateMmsUploadResult({ ...validUpload, mediaKey: new Uint8Array(16) }),
+      /mediaKey length/,
+    );
   });
 });

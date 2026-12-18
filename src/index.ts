@@ -13,6 +13,8 @@ export type {
   AckWatcher,
   IncomingMsmsgStanza,
   MmsDownloadRequest,
+  MmsUploadRequest,
+  MmsUploadResult,
   MuseBinaryNode,
   MuseHost,
   MuseSignalCiphertext,
@@ -55,9 +57,12 @@ export {
 } from './manager.js';
 
 export {
+  DEFAULT_MAX_OUTBOUND_MEDIA_BYTES,
   downloadMuseMedia,
   downloadMuseMediaStream,
   downloadMuseMediaToFile,
+  validateMmsUploadResult,
+  validateOutboundMedia,
   type DownloadMuseMediaFileResult,
   type DownloadMuseMediaOptions,
   type DownloadMuseMediaStreamOptions,

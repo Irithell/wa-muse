@@ -36,6 +36,22 @@ export interface MmsDownloadRequest {
   url?: string;
 }
 
+export interface MmsUploadRequest {
+  bytes: Uint8Array;
+  mediaType: MediaType;
+  timeoutMs?: number;
+}
+
+export interface MmsUploadResult {
+  mediaUrl: string;
+  directPath: string;
+  mediaKey: Uint8Array;
+  fileSha256: Uint8Array;
+  fileEncSha256: Uint8Array;
+  fileLength: number;
+  mediaKeyTimestamp: number;
+}
+
 export interface AckWatcher {
   promise: Promise<Record<string, string>>;
   cancel(): void;
@@ -60,6 +76,7 @@ export interface MuseHost {
   resyncAppState(force?: boolean): Promise<void>;
   downloadMms(request: MmsDownloadRequest): Promise<Uint8Array>;
   downloadMmsStream(request: MmsDownloadRequest): Promise<Readable>;
+  uploadMms(request: MmsUploadRequest): Promise<MmsUploadResult>;
 
   onMsmsg(handler: (stanza: IncomingMsmsgStanza) => void | Promise<void>): () => void;
   onSyncDRootSecret(

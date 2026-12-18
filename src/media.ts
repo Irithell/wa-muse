@@ -2,8 +2,60 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import type { MuseHost } from './host.js';
+import type { MmsUploadResult, MuseHost } from './host.js';
 import type { MuseMediaDescriptor } from './wire.js';
+
+export const DEFAULT_MAX_OUTBOUND_MEDIA_BYTES = 32 * 1024 * 1024;
+
+const BLOCKED_EXECUTABLE_MIME_TYPES = new Set([
+  'application/vnd.android.package-archive',
+  'application/java-archive',
+  'application/x-msdownload',
+  'application/x-executable',
+  'application/x-sh',
+]);
+
+/** Validates outbound media bytes and MIME type before uploading to WhatsApp MMS. */
+export function validateOutboundMedia(
+  bytes: Uint8Array,
+  mimetype: string,
+  maxBytes: number = DEFAULT_MAX_OUTBOUND_MEDIA_BYTES,
+): void {
+  if (bytes.length === 0) {
+    throw new Error('Outbound media payload must not be empty');
+  }
+  if (bytes.length > maxBytes) {
+    throw new Error(`Outbound media payload (${bytes.length} bytes) exceeds maxBytes limit (${maxBytes})`);
+  }
+  const normalizedMime = mimetype.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (normalizedMime.length === 0) {
+    throw new Error('Outbound media mimetype must not be empty');
+  }
+  if (BLOCKED_EXECUTABLE_MIME_TYPES.has(normalizedMime)) {
+    throw new Error(`Outbound media mimetype "${normalizedMime}" is blocked`);
+  }
+}
+
+/** Validates MMS upload metadata required to construct a valid WASA media protobuf. */
+export function validateMmsUploadResult(result: MmsUploadResult): void {
+  if (!result.directPath.startsWith('/')) {
+    throw new Error(`Invalid MMS upload directPath: "${result.directPath}"`);
+  }
+  if (result.mediaKey.length !== 32) {
+    throw new Error(`Invalid MMS upload mediaKey length: expected 32, got ${result.mediaKey.length}`);
+  }
+  if (result.fileSha256.length !== 32) {
+    throw new Error(`Invalid MMS upload fileSha256 length: expected 32, got ${result.fileSha256.length}`);
+  }
+  if (result.fileEncSha256.length !== 32) {
+    throw new Error(
+      `Invalid MMS upload fileEncSha256 length: expected 32, got ${result.fileEncSha256.length}`,
+    );
+  }
+  if (result.fileLength <= 0) {
+    throw new Error(`Invalid MMS upload fileLength: ${result.fileLength}`);
+  }
+}
 
 export interface DownloadMuseMediaStreamOptions {
   /** Rejects before or during download if the payload exceeds this byte limit. */
