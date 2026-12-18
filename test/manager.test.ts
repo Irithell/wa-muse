@@ -874,11 +874,23 @@ describe('manager', () => {
       seconds: 5,
     });
 
+    await muse.sendMessage({
+      sticker: new Uint8Array([0x52, 0x49, 0x46, 0x46]),
+      isAnimated: false,
+      width: 512,
+      height: 512,
+    });
+
+    await muse.sendMessage({
+      ptv: new Uint8Array([0x00, 0x00, 0x00, 0x20]),
+      seconds: 4,
+    });
+
     assert.deepEqual(
       fake.uploadCalls.map((u) => u.mediaType),
-      ['image', 'document', 'ptt', 'video'],
+      ['image', 'document', 'ptt', 'video', 'sticker', 'ptv'],
     );
-    assert.equal(fake.sentNodes.length, 4);
+    assert.equal(fake.sentNodes.length, 6);
     for (const node of fake.sentNodes) {
       assert.equal(node.attrs.type, 'media');
     }

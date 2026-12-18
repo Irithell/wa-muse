@@ -350,9 +350,60 @@ describe('wire', () => {
         },
       }),
     );
-    assert.ok(activityEvt && activityEvt.kind === 'event');
-    assert.equal(activityEvt.eventName, 'activity.updated');
+    assert.ok(activityEvt && activityEvt.kind === 'activity.updated');
     assert.deepEqual(activityEvt.payload, { state: 'running' });
+
+    const browserEvt = parseControlEventPayload(
+      wrap({
+        version: 1,
+        type: 'event',
+        payload: { event: 'browser_task.presentation', payload: { task_id: 'bt-1' } },
+      }),
+    );
+    assert.ok(browserEvt && browserEvt.kind === 'browser_task.presentation');
+    assert.equal(browserEvt.payload.task_id, 'bt-1');
+
+    const ideasEvt = parseControlEventPayload(
+      wrap({
+        version: 1,
+        type: 'event',
+        payload: { event: 'ideas.snapshot', payload: { cards: [] } },
+      }),
+    );
+    assert.ok(ideasEvt && ideasEvt.kind === 'ideas.snapshot');
+
+    const allVariantsIdentity = parseControlEventPayload(
+      wrap({
+        version: 1,
+        type: 'event',
+        payload: {
+          event: 'identity.updated',
+          payload: {
+            name: 'Muse Full',
+            avatar: {
+              secure_image: {
+                direct_path: '/v/t62/s',
+                media_key_b64: sampleMediaKeyB64,
+                mime_type: 'image/webp',
+                sidecar_b64: 'U0lERUNBUg==',
+              },
+              secure_video_variants: [
+                { variant: 'connecting', media: { direct_path: '/v/t62/v1', media_key_b64: sampleMediaKeyB64, mime_type: 'video/mp4' } },
+                { variant: 'milestone_level_up', media: { direct_path: '/v/t62/v2', media_key_b64: sampleMediaKeyB64, mime_type: 'video/mp4' } },
+                { variant: 'waiting_for_subagents', media: { direct_path: '/v/t62/v3', media_key_b64: sampleMediaKeyB64, mime_type: 'video/mp4' } },
+              ],
+            },
+          },
+        },
+      }),
+    );
+    assert.ok(allVariantsIdentity && allVariantsIdentity.kind === 'identity.updated');
+    assert.equal(allVariantsIdentity.avatarStatic?.sidecarBase64, 'U0lERUNBUg==');
+    assert.deepEqual(Object.keys(allVariantsIdentity.avatarVideos).sort(), [
+      'connecting',
+      'milestone_level_up',
+      'waiting_for_subagents',
+    ]);
 
     const identityFixture = loadFixture<Record<string, unknown>>('identity-updated.json');
     const parsedId = parseControlEventPayload(wrap(identityFixture));

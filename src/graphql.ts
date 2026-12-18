@@ -10,6 +10,11 @@ export interface MuseGraphqlDocIds {
   WassBotProfileQuery: string;
   AiSubscriptionStateQuery: string;
   HatchContactsMuseStatusQuery: string;
+  MetaAIVoiceWAOptionsFetchQuery: string;
+  MetaAiCommandGetQuery: string;
+  PmtaGetAiControlsQuery: string;
+  WamoAfsSubscriptionInfoQuery: string;
+  WAGenAIPresetsQuery: string;
 }
 
 export const MUSE_GRAPHQL_DOC_IDS: Readonly<MuseGraphqlDocIds> = {
@@ -19,6 +24,11 @@ export const MUSE_GRAPHQL_DOC_IDS: Readonly<MuseGraphqlDocIds> = {
   WassBotProfileQuery: '39532700399676520',
   AiSubscriptionStateQuery: '27296789283296819',
   HatchContactsMuseStatusQuery: '29195518256787308',
+  MetaAIVoiceWAOptionsFetchQuery: '25173439348954281',
+  MetaAiCommandGetQuery: '26391941983796719',
+  PmtaGetAiControlsQuery: '35629699809954692',
+  WamoAfsSubscriptionInfoQuery: '26173991525527519',
+  WAGenAIPresetsQuery: '29435974589341042',
 };
 
 export interface WwwGraphqlOptions {
@@ -57,6 +67,7 @@ export interface HatchLinkedStatus {
 
 export interface AiBenefitBalance {
   benefitType?: string;
+  remainingCredits?: number;
   refreshDate?: number;
   raw: Record<string, unknown>;
 }
@@ -81,9 +92,41 @@ export interface WassBotProfile {
   botFbid: string;
   profilePicThumbUrl?: string;
   profilePicFullUrl?: string;
+  tos?: Record<string, unknown>;
   isDeprecated: boolean;
   hcaEntrypointId?: string;
   generatedEmoji?: string;
+  raw: Record<string, unknown>;
+}
+
+export interface MetaAiVoiceOption {
+  category?: string;
+  name: string;
+  identifier: string;
+  subtitle?: string;
+  sampleAudioUrl?: string;
+  thumbnailUrl?: string;
+  version?: string;
+  ringColor?: string;
+  raw: Record<string, unknown>;
+}
+
+export interface MetaAiCommand {
+  id: string;
+  name: string;
+  description?: string;
+  prompt?: string;
+  raw: Record<string, unknown>;
+}
+
+export interface AiControlsState {
+  contentSettings?: string;
+  raw: Record<string, unknown>;
+}
+
+export interface WamoSubscriptionInfo {
+  errorCode?: string;
+  subscriptionInfo: Record<string, unknown> | null;
   raw: Record<string, unknown>;
 }
 
@@ -439,12 +482,17 @@ async function executeAuthenticatedWwwGraphql(
 }
 
 function parseWassProfileRecord(raw: Record<string, unknown>): WassBotProfile {
+  const tos =
+    raw.tos !== null && typeof raw.tos === 'object' && !Array.isArray(raw.tos)
+      ? (raw.tos as Record<string, unknown>)
+      : undefined;
   return {
     botFbid: typeof raw.bot_fbid === 'string' ? raw.bot_fbid : '',
     profilePicThumbUrl:
       typeof raw.profile_pic_thumb_url === 'string' ? raw.profile_pic_thumb_url : undefined,
     profilePicFullUrl:
       typeof raw.profile_pic_full_url === 'string' ? raw.profile_pic_full_url : undefined,
+    tos,
     isDeprecated: Boolean(raw.is_deprecated),
     hcaEntrypointId:
       typeof raw.hca_entrypoint_id === 'string' ? raw.hca_entrypoint_id : undefined,
@@ -528,6 +576,8 @@ export async function fetchAiSubscriptionState(
         )
         .map((item) => ({
           benefitType: typeof item.benefit_type === 'string' ? item.benefit_type : undefined,
+          remainingCredits:
+            typeof item.remaining_credits === 'number' ? item.remaining_credits : undefined,
           refreshDate: typeof item.refresh_date === 'number' ? item.refresh_date : undefined,
           raw: item,
         }))
@@ -659,4 +709,155 @@ export async function fetchContactsMuseStatus(
         typeof item.connection_state === 'string' ? item.connection_state : undefined,
       raw: item,
     }));
+}
+
+/** Fetches available Meta AI voice options (`MetaAIVoiceWAOptionsFetchQuery`). */
+export async function fetchMetaAiVoiceOptions(
+  host: MuseHost,
+  store: MuseKeyStore,
+  options: WwwGraphqlOptions = {},
+): Promise<MetaAiVoiceOption[]> {
+  const docId =
+    options.docIds?.MetaAIVoiceWAOptionsFetchQuery ??
+    MUSE_GRAPHQL_DOC_IDS.MetaAIVoiceWAOptionsFetchQuery;
+  const data = await executeAuthenticatedWwwGraphql(
+    host,
+    store,
+    'MetaAIVoiceWAOptionsFetchQuery',
+    docId,
+    {},
+    options,
+  );
+
+  const list = Object.values(data).find((value): value is unknown[] => Array.isArray(value)) ?? [];
+  return list
+    .filter(
+      (item): item is Record<string, unknown> =>
+        item !== null && typeof item === 'object' && !Array.isArray(item),
+    )
+    .map((item) => ({
+      category: typeof item.category === 'string' ? item.category : undefined,
+      name: typeof item.name === 'string' ? item.name : '',
+      identifier: typeof item.identifier === 'string' ? item.identifier : '',
+      subtitle: typeof item.subtitle === 'string' ? item.subtitle : undefined,
+      sampleAudioUrl:
+        typeof item.sample_audio_url === 'string' ? item.sample_audio_url : undefined,
+      thumbnailUrl: typeof item.thumbnail_url === 'string' ? item.thumbnail_url : undefined,
+      version: typeof item.version === 'string' ? item.version : undefined,
+      ringColor: typeof item.ring_color === 'string' ? item.ring_color : undefined,
+      raw: item,
+    }));
+}
+
+/** Fetches available Meta AI slash commands (`MetaAiCommandGetQuery`). */
+export async function fetchMetaAiCommands(
+  host: MuseHost,
+  store: MuseKeyStore,
+  options: WwwGraphqlOptions = {},
+): Promise<MetaAiCommand[]> {
+  const docId =
+    options.docIds?.MetaAiCommandGetQuery ?? MUSE_GRAPHQL_DOC_IDS.MetaAiCommandGetQuery;
+  const data = await executeAuthenticatedWwwGraphql(
+    host,
+    store,
+    'MetaAiCommandGetQuery',
+    docId,
+    {},
+    options,
+  );
+
+  const list = Object.values(data).find((value): value is unknown[] => Array.isArray(value)) ?? [];
+  return list
+    .filter(
+      (item): item is Record<string, unknown> =>
+        item !== null && typeof item === 'object' && !Array.isArray(item),
+    )
+    .map((item) => ({
+      id: typeof item.id === 'string' ? item.id : '',
+      name: typeof item.name === 'string' ? item.name : '',
+      description: typeof item.description === 'string' ? item.description : undefined,
+      prompt: typeof item.prompt === 'string' ? item.prompt : undefined,
+      raw: item,
+    }));
+}
+
+/** Fetches account AI content controls (`PmtaGetAiControlsQuery`). */
+export async function fetchAiControls(
+  host: MuseHost,
+  store: MuseKeyStore,
+  options: WwwGraphqlOptions = {},
+): Promise<AiControlsState> {
+  const docId =
+    options.docIds?.PmtaGetAiControlsQuery ?? MUSE_GRAPHQL_DOC_IDS.PmtaGetAiControlsQuery;
+  const data = await executeAuthenticatedWwwGraphql(
+    host,
+    store,
+    'PmtaGetAiControlsQuery',
+    docId,
+    {},
+    options,
+  );
+
+  const root = Object.values(data).find(
+    (value): value is Record<string, unknown> =>
+      value !== null && typeof value === 'object' && !Array.isArray(value),
+  );
+  const raw = root ?? data;
+  const controls =
+    raw.ai_controls !== null && typeof raw.ai_controls === 'object' && !Array.isArray(raw.ai_controls)
+      ? (raw.ai_controls as Record<string, unknown>)
+      : raw;
+
+  return {
+    contentSettings:
+      typeof controls.content_settings === 'string' ? controls.content_settings : undefined,
+    raw,
+  };
+}
+
+/** Fetches WAMO AFS subscription info (`WamoAfsSubscriptionInfoQuery`). */
+export async function fetchWamoSubscriptionInfo(
+  host: MuseHost,
+  store: MuseKeyStore,
+  options: WwwGraphqlOptions = {},
+): Promise<WamoSubscriptionInfo> {
+  const docId =
+    options.docIds?.WamoAfsSubscriptionInfoQuery ??
+    MUSE_GRAPHQL_DOC_IDS.WamoAfsSubscriptionInfoQuery;
+  const data = await executeAuthenticatedWwwGraphql(
+    host,
+    store,
+    'WamoAfsSubscriptionInfoQuery',
+    docId,
+    {},
+    options,
+  );
+
+  const root = Object.values(data).find(
+    (value): value is Record<string, unknown> =>
+      value !== null && typeof value === 'object' && !Array.isArray(value),
+  );
+  const raw = root ?? data;
+  const info =
+    raw.subscription_info !== null &&
+    typeof raw.subscription_info === 'object' &&
+    !Array.isArray(raw.subscription_info)
+      ? (raw.subscription_info as Record<string, unknown>)
+      : null;
+
+  return {
+    errorCode: typeof raw.error_code === 'string' ? raw.error_code : undefined,
+    subscriptionInfo: info,
+    raw,
+  };
+}
+
+/** Fetches available GenAI media presets (`WAGenAIPresetsQuery`). */
+export async function fetchGenAiPresets(
+  host: MuseHost,
+  store: MuseKeyStore,
+  options: WwwGraphqlOptions = {},
+): Promise<Record<string, unknown>> {
+  const docId = options.docIds?.WAGenAIPresetsQuery ?? MUSE_GRAPHQL_DOC_IDS.WAGenAIPresetsQuery;
+  return executeAuthenticatedWwwGraphql(host, store, 'WAGenAIPresetsQuery', docId, {}, options);
 }

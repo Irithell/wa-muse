@@ -21,7 +21,12 @@ export interface MuseMediaDescriptor {
   mediaKeyTimestampMs?: number;
   width?: number;
   height?: number;
+  seconds?: number;
   filename?: string;
+  description?: string;
+  contentHash?: string;
+  thumbnailJpegBase64?: string;
+  sidecarBase64?: string;
   url?: string;
 }
 
@@ -55,7 +60,8 @@ export interface MuseIdentityEvent {
   kind: 'identity.updated';
   name?: string;
   avatarStatic?: MuseMediaDescriptor;
-  avatarVideos: Partial<Record<MuseAvatarVideoVariant, MuseMediaDescriptor>>;
+  /** All animated avatar video variants keyed by server variant name (e.g. `idle`, `working`, `making_something`, `connecting`, `milestone_level_up`, `waiting_for_subagents`). */
+  avatarVideos: Record<string, MuseMediaDescriptor>;
   media: MuseMediaDescriptor[];
   raw: Record<string, unknown>;
 }
@@ -114,6 +120,30 @@ export interface MuseNotificationEvent {
   raw: Record<string, unknown>;
 }
 
+export interface MuseActivityUpdatedEvent {
+  kind: 'activity.updated';
+  payload: Record<string, unknown>;
+  seq?: number;
+  timestampMs?: number;
+  raw: Record<string, unknown>;
+}
+
+export interface MuseBrowserTaskEvent {
+  kind: 'browser_task.presentation';
+  payload: Record<string, unknown>;
+  seq?: number;
+  timestampMs?: number;
+  raw: Record<string, unknown>;
+}
+
+export interface MuseIdeasSnapshotEvent {
+  kind: 'ideas.snapshot';
+  payload: Record<string, unknown>;
+  seq?: number;
+  timestampMs?: number;
+  raw: Record<string, unknown>;
+}
+
 export interface MuseGenericControlEvent {
   kind: 'event';
   eventName: string;
@@ -134,8 +164,28 @@ export type MuseControlEvent =
   | MuseRpcResponseEvent
   | MuseHitlApprovalEvent
   | MuseNotificationEvent
+  | MuseActivityUpdatedEvent
+  | MuseBrowserTaskEvent
+  | MuseIdeasSnapshotEvent
   | MuseGenericControlEvent
   | MuseUnknownControlEvent;
+
+export interface MuseInlineWidget {
+  id?: string;
+  kind: string;
+  data?: unknown;
+  state?: string;
+  raw: Record<string, unknown>;
+}
+
+export interface MuseRichResource {
+  kind?: string;
+  uri?: string;
+  label?: string;
+  mimeType?: string;
+  metadata?: Record<string, unknown>;
+  raw: Record<string, unknown>;
+}
 
 export interface MuseRichResponse {
   responseId: string;
@@ -147,6 +197,8 @@ export interface MuseRichResponse {
   isThread?: boolean;
   transcriptSurface?: string;
   media: MuseMediaDescriptor[];
+  inlineWidgets: MuseInlineWidget[];
+  resources: MuseRichResource[];
   raw: Record<string, unknown>;
 }
 
@@ -246,7 +298,14 @@ function buildMediaDescriptor(
   options: {
     kind: MuseMediaKind;
     origin: MuseMediaOrigin;
-    fallbackMeta?: { filename?: string; fileLength?: number; mimeType?: string };
+    fallbackMeta?: {
+      filename?: string;
+      fileLength?: number;
+      mimeType?: string;
+      description?: string;
+      contentHash?: string;
+      thumbnailJpegBase64?: string;
+    };
   },
 ): MuseMediaDescriptor | null {
   const directPath =
@@ -305,7 +364,17 @@ function buildMediaDescriptor(
       typeof rec.media_key_timestamp_ms === 'number' ? rec.media_key_timestamp_ms : undefined,
     width: typeof rec.width === 'number' ? rec.width : undefined,
     height: typeof rec.height === 'number' ? rec.height : undefined,
+    seconds: typeof rec.seconds === 'number' ? rec.seconds : undefined,
     filename,
+    description:
+      typeof rec.description === 'string' ? rec.description : options.fallbackMeta?.description,
+    contentHash:
+      typeof rec.content_hash === 'string' ? rec.content_hash : options.fallbackMeta?.contentHash,
+    thumbnailJpegBase64:
+      typeof rec.thumbnail_jpeg_b64 === 'string'
+        ? rec.thumbnail_jpeg_b64
+        : options.fallbackMeta?.thumbnailJpegBase64,
+    sidecarBase64: typeof rec.sidecar_b64 === 'string' ? rec.sidecar_b64 : undefined,
     url: validUrl,
   };
 }
@@ -381,6 +450,10 @@ function extractFileMetadataMedia(envelope: Record<string, unknown> | null): Mus
           : typeof entryRec.mimeType === 'string'
             ? entryRec.mimeType
             : undefined,
+      description: typeof entryRec.description === 'string' ? entryRec.description : undefined,
+      contentHash: typeof entryRec.content_hash === 'string' ? entryRec.content_hash : undefined,
+      thumbnailJpegBase64:
+        typeof entryRec.thumbnail_jpeg_b64 === 'string' ? entryRec.thumbnail_jpeg_b64 : undefined,
     };
 
     const encrypted = entryRec.encrypted_media;
@@ -557,6 +630,31 @@ export function parseRichResponseMessage(message: proto.IMessage): MuseRichRespo
       ? fileMetadataMedia
       : extractEmbeddedMedia(raw, { kind: 'unknown', origin: 'scan' });
 
+  const inlineWidgets: MuseInlineWidget[] = Array.isArray(envelope?.inline_widgets)
+    ? envelope.inline_widgets
+        .filter((item): item is Record<string, unknown> => isPlainObject(item))
+        .map((item) => ({
+          id: typeof item.id === 'string' ? item.id : undefined,
+          kind: typeof item.kind === 'string' ? item.kind : 'unknown',
+          data: item.data,
+          state: typeof item.state === 'string' ? item.state : undefined,
+          raw: item,
+        }))
+    : [];
+
+  const resources: MuseRichResource[] = Array.isArray(streamRow?.resources)
+    ? streamRow.resources
+        .filter((item): item is Record<string, unknown> => isPlainObject(item))
+        .map((item) => ({
+          kind: typeof item.kind === 'string' ? item.kind : undefined,
+          uri: typeof item.uri === 'string' ? item.uri : undefined,
+          label: typeof item.label === 'string' ? item.label : undefined,
+          mimeType: typeof item.mime_type === 'string' ? item.mime_type : undefined,
+          metadata: isPlainObject(item.metadata) ? item.metadata : undefined,
+          raw: item,
+        }))
+    : [];
+
   return {
     responseId: raw.response_id,
     text: displayText,
@@ -569,6 +667,8 @@ export function parseRichResponseMessage(message: proto.IMessage): MuseRichRespo
     transcriptSurface:
       typeof streamRow?.transcript_surface === 'string' ? streamRow.transcript_surface : undefined,
     media,
+    inlineWidgets,
+    resources,
     raw,
   };
 }
@@ -585,10 +685,6 @@ export function parseRichResponsePayload(plaintext: Uint8Array): MuseRichRespons
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isAvatarVideoVariant(value: string): value is MuseAvatarVideoVariant {
-  return value === 'idle' || value === 'working' || value === 'making_something';
 }
 
 function decodeResponseBody(
@@ -612,7 +708,7 @@ function decodeResponseBody(
 function parseIdentityEvent(inner: Record<string, unknown>): MuseIdentityEvent {
   const avatar = isPlainObject(inner.avatar) ? inner.avatar : null;
   let avatarStatic: MuseMediaDescriptor | undefined;
-  const avatarVideos: Partial<Record<MuseAvatarVideoVariant, MuseMediaDescriptor>> = {};
+  const avatarVideos: Record<string, MuseMediaDescriptor> = {};
 
   if (avatar && isPlainObject(avatar.secure_image)) {
     avatarStatic =
@@ -622,10 +718,7 @@ function parseIdentityEvent(inner: Record<string, unknown>): MuseIdentityEvent {
 
   if (avatar && Array.isArray(avatar.secure_video_variants)) {
     for (const item of avatar.secure_video_variants) {
-      if (!isPlainObject(item) || typeof item.variant !== 'string') {
-        continue;
-      }
-      if (!isAvatarVideoVariant(item.variant)) {
+      if (!isPlainObject(item) || typeof item.variant !== 'string' || item.variant.length === 0) {
         continue;
       }
       const mediaObj = isPlainObject(item.media) ? item.media : item;
@@ -636,7 +729,7 @@ function parseIdentityEvent(inner: Record<string, unknown>): MuseIdentityEvent {
     }
   } else if (avatar && isPlainObject(avatar.secure_video_variants)) {
     for (const [variant, value] of Object.entries(avatar.secure_video_variants)) {
-      if (!isAvatarVideoVariant(variant) || !isPlainObject(value)) {
+      if (variant.length === 0 || !isPlainObject(value)) {
         continue;
       }
       const mediaObj = isPlainObject(value.media) ? value.media : value;
@@ -649,7 +742,7 @@ function parseIdentityEvent(inner: Record<string, unknown>): MuseIdentityEvent {
 
   if (avatar && isPlainObject(avatar.states)) {
     for (const [variant, value] of Object.entries(avatar.states)) {
-      if (!isAvatarVideoVariant(variant) || !isPlainObject(value) || avatarVideos[variant]) {
+      if (variant.length === 0 || !isPlainObject(value) || avatarVideos[variant]) {
         continue;
       }
       const mediaObj = isPlainObject(value.secure_video) ? value.secure_video : value;
@@ -848,6 +941,39 @@ export function parseControlEventMessage(message: proto.IMessage): MuseControlEv
 
     if (eventName === 'notification' && inner) {
       return parseNotificationEvent(inner, envelopePayload);
+    }
+
+    if (eventName === 'activity.updated' && inner) {
+      return {
+        kind: 'activity.updated',
+        payload: inner,
+        seq: typeof envelopePayload.seq === 'number' ? envelopePayload.seq : undefined,
+        timestampMs:
+          typeof envelopePayload.ts_ms === 'number' ? envelopePayload.ts_ms : undefined,
+        raw: inner,
+      };
+    }
+
+    if (eventName === 'browser_task.presentation' && inner) {
+      return {
+        kind: 'browser_task.presentation',
+        payload: inner,
+        seq: typeof envelopePayload.seq === 'number' ? envelopePayload.seq : undefined,
+        timestampMs:
+          typeof envelopePayload.ts_ms === 'number' ? envelopePayload.ts_ms : undefined,
+        raw: inner,
+      };
+    }
+
+    if (eventName === 'ideas.snapshot' && inner) {
+      return {
+        kind: 'ideas.snapshot',
+        payload: inner,
+        seq: typeof envelopePayload.seq === 'number' ? envelopePayload.seq : undefined,
+        timestampMs:
+          typeof envelopePayload.ts_ms === 'number' ? envelopePayload.ts_ms : undefined,
+        raw: inner,
+      };
     }
 
     if (typeof eventName === 'string' && inner) {

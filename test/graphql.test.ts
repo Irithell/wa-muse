@@ -4,10 +4,15 @@ import { Readable } from 'node:stream';
 import { describe, it } from 'node:test';
 import {
   executeWwwGraphql,
+  fetchAiControls,
   fetchAiSubscriptionState,
   fetchCanonicalAccessToken,
   fetchContactsMuseStatus,
+  fetchGenAiPresets,
   fetchHatchLinkedStatus,
+  fetchMetaAiCommands,
+  fetchMetaAiVoiceOptions,
+  fetchWamoSubscriptionInfo,
   fetchWassBotProfile,
   fetchWassProfiles,
   invalidateCanonicalToken,
@@ -293,7 +298,13 @@ describe('graphql', () => {
               is_subscribed_to_ai_benefit: true,
               subscribed_tier: 'PLUS',
               affordable_benefits_v2: ['IMAGINE_IMAGE'],
-              benefit_balances: [{ benefit_type: 'IMAGINE_IMAGE', refresh_date: 1799456173 }],
+              benefit_balances: [
+                {
+                  benefit_type: 'IMAGINE_IMAGE',
+                  remaining_credits: 200000,
+                  refresh_date: 1799456173,
+                },
+              ],
             },
           },
         }),
@@ -306,6 +317,7 @@ describe('graphql', () => {
     assert.equal(sub.isSubscribed, true);
     assert.deepEqual(sub.affordableBenefits, ['IMAGINE_IMAGE']);
     assert.equal(sub.benefitBalances.length, 1);
+    assert.equal(sub.benefitBalances[0]?.remainingCredits, 200000);
 
     const wassListFetch: typeof globalThis.fetch = async () =>
       new Response(
@@ -374,5 +386,55 @@ describe('graphql', () => {
       fetchContactsMuseStatus(host, store, tooMany, { fetch: contactsFetch }),
       /at most 500 contacts/,
     );
+
+    const voiceFetch: typeof globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            xwa_meta_ai_voice_options_for_wa: [
+              { category: 'META_AI_VOICE', name: 'Aspen', identifier: 'Meta_AI_S11', subtitle: 'Medium pitch' },
+            ],
+          },
+        }),
+        { status: 200 },
+      );
+    const voices = await fetchMetaAiVoiceOptions(host, store, { fetch: voiceFetch });
+    assert.equal(voices[0]?.name, 'Aspen');
+    assert.equal(voices[0]?.identifier, 'Meta_AI_S11');
+
+    const cmdFetch: typeof globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: { wa_meta_ai_command_get: [{ id: 'imagine', name: 'imagine', description: 'Create an image' }] },
+        }),
+        { status: 200 },
+      );
+    const cmds = await fetchMetaAiCommands(host, store, { fetch: cmdFetch });
+    assert.equal(cmds[0]?.id, 'imagine');
+
+    const controlsFetch: typeof globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: { xwa_ai_controls: { ai_controls: { content_settings: 'AGE_13_PLUS' } } },
+        }),
+        { status: 200 },
+      );
+    const controls = await fetchAiControls(host, store, { fetch: controlsFetch });
+    assert.equal(controls.contentSettings, 'AGE_13_PLUS');
+
+    const wamoFetch: typeof globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: { xwa_query_wamo_afs_subscription_info: { error_code: 'NO_WAMO_AFS_SUBSCRIPTION', subscription_info: null } },
+        }),
+        { status: 200 },
+      );
+    const wamo = await fetchWamoSubscriptionInfo(host, store, { fetch: wamoFetch });
+    assert.equal(wamo.errorCode, 'NO_WAMO_AFS_SUBSCRIPTION');
+
+    const presetsFetch: typeof globalThis.fetch = async () =>
+      new Response(JSON.stringify({ data: { xfb_genai_media_preset_list: [] } }), { status: 200 });
+    const presets = await fetchGenAiPresets(host, store, { fetch: presetsFetch });
+    assert.ok('xfb_genai_media_preset_list' in presets);
   });
 });
