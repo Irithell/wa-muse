@@ -1,0 +1,12 @@
+# Dependencies & build output
+node_modules/
+dist/
+*.tgz
+*.log
+
+# Local research, reference clones, and credentials
+work/
+ref/
+poc/
+docs/
+.auth/

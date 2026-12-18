@@ -1,0 +1,220 @@
+# wa-muse
+
+Muse / Hatch AI agent plugin for [Baileys](https://github.com/WhiskeySockets/Baileys): WASA end-to-end messaging, `msmsg` streaming responses, real-time agent status and identity events, linked channel inspection, and MMS media decryption.
+
+Baileys stays the owner of the WhatsApp socket, Noise transport, Signal sessions, and App State SyncD. `wa-muse` attaches to a `WASocket` you already have and adds Muse protocol support without opening a second connection.
+
+## Requirements
+
+- Node.js `>= 20.0.0`
+- `baileys ^7.2.0` (peer dependency)
+- A WhatsApp account with an active Muse agent linked to it
+
+## Installation
+
+Until `wa-muse` is published to npm, install it directly from GitHub alongside `baileys`:
+
+```sh
+npm install github:Irithell/wa-muse baileys
+```
+
+Or build it locally from a clone:
+
+```sh
+npm install
+npm run build
+```
+
+## Quickstart
+
+```ts
+import fs from 'node:fs'
+import makeWASocket, {
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  useMultiFileAuthState,
+} from 'baileys'
+import { createMuseManager } from 'wa-muse'
+
+async function start() {
+  const { state, saveCreds } = await useMultiFileAuthState('./.auth')
+  const { version } = await fetchLatestBaileysVersion()
+
+  const sock = makeWASocket({ version, auth: state })
+  const muse = createMuseManager(sock)
+
+  muse.on('ready', (record) => {
+    console.log('Muse root secret synced for', record.botJid)
+  })
+
+  muse.on('status', (evt) => {
+    console.log(`[${evt.sessionId}] ${evt.activityCode}: ${evt.activityText}`)
+  })
+
+  muse.on('stream', (chunk) => {
+    console.log(`(${chunk.editMode})`, chunk.text)
+  })
+
+  muse.on('error', (err) => {
+    console.error('Muse error:', err)
+  })
+
+  sock.ev.on('creds.update', saveCreds)
+
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect }) => {
+    if (connection === 'close') {
+      const statusCode = (
+        lastDisconnect?.error as { output?: { statusCode?: number } } | undefined
+      )?.output?.statusCode
+      muse.destroy()
+      if (statusCode === DisconnectReason.restartRequired) {
+        await start()
+      }
+      return
+    }
+
+    if (connection === 'open') {
+      const reply = await muse.ask('Hello! Reply in one short sentence.', { timeoutMs: 60_000 })
+      console.log('Reply:', reply.text)
+
+      for (const media of reply.media) {
+        const bytes = await muse.downloadMedia(media)
+        const filename = media.filename ?? `muse-media-${Date.now()}.bin`
+        fs.writeFileSync(filename, bytes)
+      }
+
+      muse.destroy()
+      sock.end(undefined)
+    }
+  })
+}
+
+await start()
+```
+
+## Sending Messages
+
+### `muse.sendText(text, options?)`
+
+Sends a WASA end-to-end encrypted message to the linked `@bot` JID (`SecretEncryptedMessage` inside Signal) and simultaneously sends a plaintext `deviceSentMessage` to your own primary device so the official WhatsApp client renders the message cleanly without a compatibility tombstone.
+
+```ts
+const sent = await muse.sendText('Summarize my last note', {
+  timezone: 'UTC',
+  ackTimeoutMs: 15_000,
+  syncOwnDevice: true,
+})
+console.log(sent.stanzaId, sent.botJid, sent.ack)
+```
+
+### `muse.ask(text, options?)`
+
+Sends `text` via `sendText()` and resolves with the final `MuseIncomingMessage` (`edit="last"`, `edit="full"`, or non-edited reply). Rejects with `DOMException(..., 'TimeoutError')` if `timeoutMs` (default `60_000`) elapses or if the socket disconnects.
+
+```ts
+const reply = await muse.ask('Generate a simple illustration of a cat', {
+  timeoutMs: 90_000,
+})
+console.log(reply.text, reply.sessionId, reply.media.length)
+```
+
+## Streaming & Events
+
+`MuseManager` is a typed `EventEmitter`. Every event emitted by Muse over `<enc v="2" type="msmsg">` is decrypted and parsed automatically:
+
+| Event | Payload | Description |
+| --- | --- | --- |
+| `ready` | `WasaRootSecretRecord` | Active 32-byte WASA `root_secret` captured from App State SyncD (field `89`). |
+| `status` | `MuseAgentStatusEvent` | Real-time agent telemetry (`activityCode`, `activityText`, `agentId`, `sessionId`, `isThread`, `seq`). |
+| `identity` | `MuseIdentityEvent` | Agent profile/avatar update (`media` descriptors + `raw` payload). |
+| `bootstrap` | `MuseBootstrapEvent` | `channel.bootstrap` response listing accepted event streams. |
+| `event` | `MuseGenericControlEvent` | Other Hatch control events (`hitl.approval_record`, `notification`, `activity.updated`, etc.). |
+| `stream` | `MuseIncomingMessage` | Intermediate streaming chunks (`edit="first"` and `edit="inner"`). |
+| `message` | `MuseIncomingMessage` | Final response (`edit="last"`, `edit="full"`, or single-shot), including `text`, `sections`, `sessionId`, and `media`. |
+| `receipt` | `StanzaAckEvent` | Delivery and `read` receipts from `@bot`. |
+| `error` | `Error` | Asynchronous errors raised while handling incoming stanzas. |
+
+## Downloading Media
+
+Media generated by Muse (images in `richResponseMessage` via `passthrough_payload.jarvis_envelope`) and agent avatars (`identity.updated`) are exposed as `MuseMediaDescriptor[]` on `message.media` and `identity.media`.
+
+```ts
+muse.on('message', async (msg) => {
+  for (const media of msg.media) {
+    const bytes = await muse.downloadMedia(media)
+    console.log(media.mimeType, media.mediaType, bytes.length)
+  }
+})
+```
+
+`downloadMedia()` downloads and decrypts from WhatsApp MMS (`mmg.whatsapp.net`) using Baileys' `MediaType` HKDF mapping and verifies the decrypted bytes against `media.fileSha256` with `crypto.timingSafeEqual` (disable with `{ verifyHash: false }`).
+
+## Linked Channel Status & GraphQL `doc_id` Overrides
+
+Inspect the linked Muse channel over WhatsApp's WWW GraphQL endpoint:
+
+```ts
+const status = await muse.getLinkedStatus()
+console.log(status.isPaired, status.channelFbid, status.vmType, status.vmState)
+```
+
+`getLinkedStatus()` exchanges an ephemeral RSA-2048 key over `<iq xmlns="w:mex">` (`WWWTradeNonceForAccessTokens`) once and caches the resulting Canonical User Access Token in `MuseKeyStore`.
+
+If Meta rotates persisted GraphQL `doc_id`s in a future WhatsApp release, override them without waiting for a new package release:
+
+```ts
+const muse = createMuseManager(sock, {
+  docIds: {
+    WWWTradeNonceForAccessTokens: '24184092467936760',
+    HatchLinkedStatusGetQuery: '28917918717862164',
+  },
+})
+```
+
+## Persistence (`MuseKeyStore`)
+
+By default, `createMuseManager(sock)` uses an in-memory `MuseKeyStore` (`createMemoryMuseKeyStore()`). In production, pass a persistent `MuseKeyStore` backed by your own database (SQL, Redis, MongoDB, etc.) so both `wasa-root-secret` and `canonical-token` survive restarts — especially important because the `server_cache` nonce used for `canonical-token` is single-use per device pairing.
+
+```ts
+import type { MuseKeyStore } from 'wa-muse'
+
+const store: MuseKeyStore = {
+  async get(type, ids) {
+    // Load records by (type, id) from your database
+  },
+  async set(data) {
+    // Persist or delete (when value is null) records in your database
+  },
+}
+
+const muse = createMuseManager(sock, { store })
+```
+
+`MuseKeyStore` follows the same `get(type, ids)` / `set(data)` / `clear?()` contract as Baileys' `SignalKeyStore`, with binary secrets represented as `Uint8Array`.
+
+## Custom Transport (`MuseHost`)
+
+All protocol logic depends only on the `MuseHost` interface, not directly on `WASocket`. `createMuseManager()` accepts either a Baileys `WASocket` (wrapping it with `createBaileysMuseHost(sock)`) or any custom `MuseHost` implementation for unit testing or alternative transports.
+
+## Examples & Development
+
+Run the included examples against an existing Baileys auth directory:
+
+```sh
+MUSE_AUTH_DIR=./.auth npx tsx examples/basic-chat.ts "Hello! Reply in one short sentence."
+MUSE_AUTH_DIR=./.auth npx tsx examples/listen-events.ts
+```
+
+Run typecheck, unit/integration tests, and build:
+
+```sh
+npm run typecheck
+npm test
+npm run build
+```
+
+See [DESIGN.md](./DESIGN.md) for wire-format details, cryptography, and current scope boundaries.
+
+## License
+
+MIT
