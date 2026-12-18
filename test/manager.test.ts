@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
 import { describe, it } from 'node:test';
 import { proto, unpadRandomMax16 } from 'baileys';
 import { decryptWasaMessage, encryptMsmsgPayload } from '../src/crypto.js';
@@ -50,6 +51,7 @@ function createFakeHost() {
       resyncCalls += 1;
     },
     downloadMms: async () => new Uint8Array([1, 2, 3]),
+    downloadMmsStream: async () => Readable.from([Buffer.from([1, 2, 3])]),
     onMsmsg: (handler) => {
       msmsgHandler = handler;
       return () => {

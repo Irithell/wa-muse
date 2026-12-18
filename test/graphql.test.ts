@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
 import { describe, it } from 'node:test';
 import {
   executeWwwGraphql,
@@ -24,6 +25,7 @@ function createStubHost(queryHandler: (node: MuseBinaryNode) => Promise<MuseBina
     watchAck: () => ({ promise: Promise.resolve({}), cancel: () => {} }),
     resyncAppState: async () => {},
     downloadMms: async () => new Uint8Array(),
+    downloadMmsStream: async () => Readable.from([]),
     onMsmsg: () => () => {},
     onSyncDRootSecret: () => () => {},
     onReceipt: () => () => {},

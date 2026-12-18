@@ -48,7 +48,11 @@ export {
 
 export {
   downloadMuseMedia,
+  downloadMuseMediaStream,
+  downloadMuseMediaToFile,
+  type DownloadMuseMediaFileResult,
   type DownloadMuseMediaOptions,
+  type DownloadMuseMediaStreamOptions,
 } from './media.js';
 
 export {

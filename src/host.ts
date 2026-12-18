@@ -1,3 +1,4 @@
+import type { Readable } from 'node:stream';
 import type { MediaType } from 'baileys';
 import type { WasaRootSecretRecord } from './store.js';
 
@@ -58,6 +59,7 @@ export interface MuseHost {
 
   resyncAppState(force?: boolean): Promise<void>;
   downloadMms(request: MmsDownloadRequest): Promise<Uint8Array>;
+  downloadMmsStream(request: MmsDownloadRequest): Promise<Readable>;
 
   onMsmsg(handler: (stanza: IncomingMsmsgStanza) => void | Promise<void>): () => void;
   onSyncDRootSecret(handler: (record: WasaRootSecretRecord) => void | Promise<void>): () => void;

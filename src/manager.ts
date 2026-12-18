@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import type { Readable } from 'node:stream';
 import { encodeWAMessage, proto, type WASocket } from 'baileys';
 import { createBaileysMuseHost } from './baileys-host.js';
 import {
@@ -19,7 +20,14 @@ import type {
   MuseHost,
   StanzaAckEvent,
 } from './host.js';
-import { downloadMuseMedia, type DownloadMuseMediaOptions } from './media.js';
+import {
+  downloadMuseMedia,
+  downloadMuseMediaStream,
+  downloadMuseMediaToFile,
+  type DownloadMuseMediaFileResult,
+  type DownloadMuseMediaOptions,
+  type DownloadMuseMediaStreamOptions,
+} from './media.js';
 import {
   createMemoryMuseKeyStore,
   type MuseKeyStore,
@@ -642,6 +650,23 @@ export class MuseManager extends EventEmitter {
   ): Promise<Uint8Array> {
     this.assertNotDestroyed();
     return downloadMuseMedia(this.host, descriptor, options);
+  }
+
+  async downloadMediaStream(
+    descriptor: MuseMediaDescriptor,
+    options?: DownloadMuseMediaStreamOptions,
+  ): Promise<Readable> {
+    this.assertNotDestroyed();
+    return downloadMuseMediaStream(this.host, descriptor, options);
+  }
+
+  async downloadMediaToFile(
+    descriptor: MuseMediaDescriptor,
+    filePath: string,
+    options?: DownloadMuseMediaOptions,
+  ): Promise<DownloadMuseMediaFileResult> {
+    this.assertNotDestroyed();
+    return downloadMuseMediaToFile(this.host, descriptor, filePath, options);
   }
 
   destroy(): void {

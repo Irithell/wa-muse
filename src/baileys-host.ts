@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import type { Readable } from 'node:stream';
 import {
   ALL_WA_PATCH_NAMES,
   type BinaryNode,
@@ -241,8 +242,8 @@ export function createBaileysMuseHost(sock: WASocket): MuseHost {
       await sock.resyncAppState(ALL_WA_PATCH_NAMES, force);
     },
 
-    async downloadMms(request: MmsDownloadRequest): Promise<Uint8Array> {
-      const stream = await downloadContentFromMessage(
+    async downloadMmsStream(request: MmsDownloadRequest): Promise<Readable> {
+      return downloadContentFromMessage(
         {
           directPath: request.directPath,
           mediaKey: Buffer.from(request.mediaKey),
@@ -250,7 +251,10 @@ export function createBaileysMuseHost(sock: WASocket): MuseHost {
         },
         request.mediaType,
       );
+    },
 
+    async downloadMms(request: MmsDownloadRequest): Promise<Uint8Array> {
+      const stream = await this.downloadMmsStream(request);
       const chunks: Buffer[] = [];
       for await (const chunk of stream) {
         chunks.push(Buffer.from(chunk));
