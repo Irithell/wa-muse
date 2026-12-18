@@ -11,6 +11,7 @@ import {
   encryptedStream,
   generateMessageIDV2,
   jidNormalizedUser,
+  type MediaType,
   parseAndInjectE2ESessions,
   proto,
   S_WHATSAPP_NET,
@@ -281,11 +282,17 @@ export function createBaileysMuseHost(sock: WASocket): MuseHost {
     },
 
     async uploadMms(request: MmsUploadRequest): Promise<MmsUploadResult> {
-      const encrypted = await encryptedStream(Buffer.from(request.bytes), request.mediaType);
+      const uploadMediaType: MediaType =
+        request.mediaType === 'ptt'
+          ? 'audio'
+          : request.mediaType === 'ptv'
+            ? 'video'
+            : request.mediaType;
+      const encrypted = await encryptedStream(Buffer.from(request.bytes), uploadMediaType);
       try {
         const uploaded = await sock.waUploadToServer(encrypted.encFilePath, {
           fileEncSha256B64: Buffer.from(encrypted.fileEncSha256).toString('base64'),
-          mediaType: request.mediaType,
+          mediaType: uploadMediaType,
           timeoutMs: request.timeoutMs,
         });
         return {

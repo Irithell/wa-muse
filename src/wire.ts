@@ -196,6 +196,8 @@ export interface MuseRichResponse {
   messageId?: string;
   isThread?: boolean;
   transcriptSurface?: string;
+  eventName?: string;
+  eventPayload?: Record<string, unknown>;
   media: MuseMediaDescriptor[];
   inlineWidgets: MuseInlineWidget[];
   resources: MuseRichResource[];
@@ -603,6 +605,26 @@ function decodeUnifiedResponseJson(
   }
 }
 
+function parseOptionalJsonObject(value: unknown): Record<string, unknown> | undefined {
+  if (isPlainObject(value)) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (isPlainObject(parsed)) {
+          return parsed;
+        }
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
 /** Parses `richResponseMessage.unifiedResponse` (direct or inside `protocolMessage.editedMessage`). */
 export function parseRichResponseMessage(message: proto.IMessage): MuseRichResponse | null {
   const rich =
@@ -650,7 +672,7 @@ export function parseRichResponseMessage(message: proto.IMessage): MuseRichRespo
           uri: typeof item.uri === 'string' ? item.uri : undefined,
           label: typeof item.label === 'string' ? item.label : undefined,
           mimeType: typeof item.mime_type === 'string' ? item.mime_type : undefined,
-          metadata: isPlainObject(item.metadata) ? item.metadata : undefined,
+          metadata: parseOptionalJsonObject(item.metadata),
           raw: item,
         }))
     : [];
@@ -666,6 +688,8 @@ export function parseRichResponseMessage(message: proto.IMessage): MuseRichRespo
     isThread: typeof streamRow?.is_thread === 'boolean' ? streamRow.is_thread : undefined,
     transcriptSurface:
       typeof streamRow?.transcript_surface === 'string' ? streamRow.transcript_surface : undefined,
+    eventName: typeof streamRow?.event_name === 'string' ? streamRow.event_name : undefined,
+    eventPayload: parseOptionalJsonObject(streamRow?.payload),
     media,
     inlineWidgets,
     resources,

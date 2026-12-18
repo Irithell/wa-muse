@@ -514,4 +514,44 @@ describe('wire', () => {
     );
     assert.ok(evt1.media.every((m) => m.kind === 'avatar' && m.origin === 'identity'));
   });
+
+  it('parses stringified resource metadata and stream_event_row eventName/eventPayload', () => {
+    const payload = {
+      response_id: 'resp-rich-meta-1',
+      sections: [],
+      passthrough_payload: {
+        jarvis_envelope: JSON.stringify({
+          stream_event_row: {
+            event_name: 'delta.presentation',
+            display_text: 'Shopping results',
+            payload: {
+              kind: 'shopping_results',
+              data: { products: [{ title: 'Item A' }] },
+            },
+            resources: [
+              {
+                kind: 'web',
+                uri: 'https://example.com/article',
+                label: 'Example Article',
+                metadata: JSON.stringify({
+                  domain: 'example.com',
+                  favicon_url: 'https://example.com/favicon.ico',
+                }),
+              },
+            ],
+          },
+        }),
+      },
+    };
+
+    const parsed = parseRichResponsePayload(encodeRichFixture(payload));
+    assert.ok(parsed);
+    assert.equal(parsed.eventName, 'delta.presentation');
+    assert.equal(parsed.eventPayload?.kind, 'shopping_results');
+    assert.equal(parsed.resources.length, 1);
+    assert.deepEqual(parsed.resources[0]?.metadata, {
+      domain: 'example.com',
+      favicon_url: 'https://example.com/favicon.ico',
+    });
+  });
 });

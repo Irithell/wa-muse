@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Client-initiated `hatchMetadataSync` RPC support (`requestMetadata`, `bootstrap`, `fetchIdentity`, `decideApproval`, `selectPayment`, `executeIdea`) with `requestId` correlation, 60,000-byte payload limit, and `body_encoding: "gzip"` response decoding.
 - Full `MuseIdentityEvent` avatar variant map (`avatarVideos: Record<string, MuseMediaDescriptor>` preserving all server variants such as `connecting`, `idle`, `making_something`, `milestone_level_up`, `waiting_for_subagents`, `working`), media metadata fields (`sidecarBase64`, `seconds`, `description`, `contentHash`, `thumbnailJpegBase64`), `inlineWidgets` and `resources` on `MuseRichResponse`, `online` on `MuseAgentStatusEvent`, and typed events for all 7 `hatchMetadataSync` control events (`hitl`, `notification`, `activity`, `browserTask`, `ideas`).
 - WWW GraphQL metadata queries (`getAiSubscriptionState` including per-benefit `remainingCredits`, `listWassProfiles` including `tos`, `getWassBotProfile`, `getContactsMuseStatus`, `getVoiceOptions`, `getAiCommands`, `getAiControls`, `getWamoSubscriptionInfo`, `getGenAiPresets` and their standalone `fetch*` helpers) with configurable `MUSE_GRAPHQL_DOC_IDS`.
+- Exposed `eventName` and `eventPayload` from `jarvis_envelope.stream_event_row` on `MuseRichResponse`.
+
+### Fixed
+
+- Mapped `ptt` to `audio` and `ptv` to `video` when uploading outbound MMS media via `waUploadToServer`, preventing upload host resolution failures for voice notes and video notes.
+- Parsed JSON-stringified `metadata` objects inside `stream_event_row.resources` in `parseRichResponseMessage()`.
+- Prevented `ask()` and `askStream()` from terminating early on intermediate `delta.presentation` cards (such as shopping results), waiting for the subsequent assistant reply while continuing to emit all messages on `message` / `messages.upsert`.
 
 ## [0.2.0] - 2026-12-18
 

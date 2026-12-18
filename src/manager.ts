@@ -1182,6 +1182,9 @@ export class MuseManager extends EventEmitter {
         if (expectedBotJid && msg.botJid !== expectedBotJid) {
           return;
         }
+        if (msg.eventName === 'delta.presentation') {
+          return;
+        }
         cleanup();
         resolve(msg);
       };
@@ -1327,6 +1330,7 @@ export class MuseManager extends EventEmitter {
         if (expectedBotJid && incoming.botJid !== expectedBotJid) {
           return;
         }
+        const isTerminal = incoming.isFinal && incoming.eventName !== 'delta.presentation';
         if (incoming.text.length > 0) {
           lastText = incoming.text;
         }
@@ -1338,9 +1342,12 @@ export class MuseManager extends EventEmitter {
         const msg = toMuseMessage(incoming);
         msg.text = lastText;
         msg.media = [...seenMedia.values()];
+        if (!isTerminal) {
+          msg.status = 'streaming';
+        }
         buffered.push(msg);
 
-        if (incoming.isFinal) {
+        if (isTerminal) {
           done = true;
           cleanup();
         }
