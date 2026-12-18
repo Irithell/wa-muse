@@ -110,10 +110,11 @@ const docReply = await muse.ask({
 })
 ```
 
-### `muse.ask(text, options?)` & `muse.askStream(text, options?)`
+### `muse.ask(prompt, options?)` & `muse.askStream(prompt, options?)`
 
-- `ask()` sends `text` and resolves with the final `MuseIncomingMessage` (`edit="last"` or `edit="full"`).
-- `askStream()` returns an `AsyncIterable<MuseMessage>` yielding each cumulative streaming update (`status: 'streaming'`) followed by the final reply (`status: 'final'`).
+- `ask()` sends `prompt` (text string or `MuseMessageContent`) and resolves with the final `MuseIncomingMessage` (`edit="last"` or `edit="full"`). When Muse emits an intermediate `eventName === 'delta.presentation'` card (such as shopping product cards) before the assistant's textual summary, `ask()` defers past `delta.presentation` and resolves on the subsequent `message.assistant` reply while `message` and `messages.upsert` still emit both.
+- `askStream()` returns an `AsyncIterable<MuseMessage>` yielding each cumulative streaming update (`status: 'streaming'`, including any intermediate `delta.presentation` cards and their media) followed by the final reply (`status: 'final'`).
+- Rich responses expose structured `resources` (including parsed JSON `metadata` such as `domain` and `favicon_url`), `inlineWidgets`, `eventName`, and `eventPayload` alongside `text`, `sections`, and `media`.
 - Concurrent `ask()` / `askStream()` calls targeting the same `botJid` are serialized automatically so replies never cross wires.
 
 ```ts
@@ -175,7 +176,7 @@ Available download helpers:
 Request agent metadata and act on HITL approvals on demand over WASA-encrypted `hatchMetadataSync` (`ProtocolMessage` type `35`):
 
 ```ts
-// Pull agent name, static avatar, and animated video variants (idle, working, making_something) on demand
+// Pull agent name, static avatar, and all animated video variants (e.g. connecting, idle, making_something, milestone_level_up, waiting_for_subagents, working) on demand
 const identity = await muse.fetchIdentity()
 console.log(identity.name, Object.keys(identity.avatarVideos))
 if (identity.avatarStatic) {
@@ -244,6 +245,7 @@ Keys are namespaced by your account JID (`ownLid ?? ownPn`), with transparent re
 
 - **One socket per process:** Baileys does not yet expose a hook for unknown SyncD `SyncActionValue` fields, so `createBaileysMuseHost()` observes `proto.SyncActionData.decode` globally, gated by each host's active `resyncAppState()` window. Running multiple WhatsApp accounts in the same Node.js process can still race if two hosts call `resyncAppState()` concurrently; isolate accounts in separate processes.
 - **One in-flight `ask()` per `botJid`:** Live protocol analysis confirmed `<meta target_id>` carries the `root_secret` stanza ID rather than the user's question ID, and `session_id` is thread-level. `ask()` and `askStream()` therefore serialize prompts per `botJid`.
+- **Companion Web GraphQL mutation boundary:** All WWW GraphQL queries exposed by `wa-muse` return HTTP 200 on `https://graph.whatsapp.com/graphql`. Server-side `Hatch*` mutations (such as `HatchGenAbraAccessTokenMutation` and `HatchSubscriptionGetMutation`) currently return `field_exception` (`1675030`) for Companion Web canonical tokens, so VM Control/Data Plane tunneling is not available on Companion Web sessions.
 - **Reverse-engineered protocol & account risk:** Muse/Hatch is an undocumented Meta/WhatsApp protocol. Wire formats, protobuf fields, or GraphQL `doc_id`s may change without notice, and automated usage carries a risk of account restriction or ban. Use at your own risk.
 
 ## Examples & Development
@@ -264,7 +266,7 @@ npm test
 npm run build
 ```
 
-See [DESIGN.md](./DESIGN.md) for wire-format details, cryptography, verified hypotheses, and Phase 2 scope.
+See [DESIGN.md](./DESIGN.md) for wire-format details, cryptography, verified protocol semantics, and known server-side boundaries.
 
 ## License
 
