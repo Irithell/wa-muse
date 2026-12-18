@@ -36,14 +36,18 @@ import {
   type WasaRootSecretRecord,
 } from './store.js';
 import {
+  encodeHatchMetadataRequest,
   parseControlEventMessage,
   parseRichResponseMessage,
   sanitizeLogPayload,
   type MuseAgentStatusEvent,
   type MuseBootstrapEvent,
   type MuseGenericControlEvent,
+  type MuseHitlApprovalEvent,
+  type MuseHitlDecision,
   type MuseIdentityEvent,
   type MuseMediaDescriptor,
+  type MuseNotificationEvent,
   type MuseRichResponse,
 } from './wire.js';
 
@@ -187,6 +191,34 @@ export interface MuseRootSecretOptions {
   timeoutMs?: number;
 }
 
+export interface MuseRpcOptions {
+  botJid?: string;
+  timeoutMs?: number;
+  ackTimeoutMs?: number;
+  acceptsGzip?: boolean;
+}
+
+export interface MuseRpcResult {
+  method: string;
+  status: string;
+  body?: Record<string, unknown>;
+  errorCode?: string;
+  errorMessage?: string;
+  requestId: string;
+}
+
+export interface MuseDecideApprovalParams {
+  approvalId: string;
+  decision: MuseHitlDecision;
+  alwaysScope?: string;
+  credentialId?: string;
+}
+
+export interface MuseSelectPaymentParams {
+  approvalId: string;
+  paymentId: string;
+}
+
 export interface MuseManagerOptions {
   store?: MuseKeyStore;
   botJid?: string;
@@ -200,6 +232,8 @@ export interface MuseManagerEvents {
   identity: [event: MuseIdentityEvent];
   status: [event: MuseAgentStatusEvent];
   bootstrap: [event: MuseBootstrapEvent];
+  hitl: [event: MuseHitlApprovalEvent];
+  notification: [event: MuseNotificationEvent];
   event: [event: MuseGenericControlEvent];
   stream: [message: MuseIncomingMessage];
   message: [message: MuseIncomingMessage];
@@ -261,6 +295,7 @@ export class MuseManager extends EventEmitter {
   private readonly pendingWaiters = new Set<(err: Error) => void>();
   private readonly messageWaiters = new Set<(msg: MuseIncomingMessage) => void>();
   private readonly streamWaiters = new Set<(msg: MuseIncomingMessage) => void>();
+  private readonly rpcWaiters = new Map<string, (res: MuseRpcResult) => void>();
   private readonly askQueues = new Map<string, Promise<void>>();
   private readonly typedEv = new TypedMuseEv();
   private cachedRootSecret: WasaRootSecretRecord | null = null;
@@ -479,7 +514,52 @@ export class MuseManager extends EventEmitter {
           this.typedEv.emitTyped('agent.identity', controlEvent);
           this.emit('identity', controlEvent);
         } else if (controlEvent.kind === 'channel.bootstrap') {
+          if (controlEvent.requestId) {
+            const waiter = this.rpcWaiters.get(controlEvent.requestId);
+            if (waiter) {
+              waiter({
+                method: 'channel.bootstrap',
+                status: controlEvent.status,
+                body: controlEvent.body ?? { accepted: controlEvent.accepted },
+                errorCode: controlEvent.errorCode,
+                errorMessage: controlEvent.errorMessage,
+                requestId: controlEvent.requestId,
+              });
+            }
+          }
           this.emit('bootstrap', controlEvent);
+        } else if (controlEvent.kind === 'rpc.response') {
+          if (controlEvent.requestId) {
+            const waiter = this.rpcWaiters.get(controlEvent.requestId);
+            if (waiter) {
+              waiter({
+                method: controlEvent.method,
+                status: controlEvent.status,
+                body: controlEvent.body,
+                errorCode: controlEvent.errorCode,
+                errorMessage: controlEvent.errorMessage,
+                requestId: controlEvent.requestId,
+              });
+            }
+          }
+        } else if (controlEvent.kind === 'hitl.approval_record') {
+          this.emit('hitl', controlEvent);
+          this.emit('event', {
+            kind: 'event',
+            eventName: 'hitl.approval_record',
+            payload: controlEvent.raw,
+            seq: controlEvent.seq,
+            timestampMs: controlEvent.timestampMs,
+          });
+        } else if (controlEvent.kind === 'notification') {
+          this.emit('notification', controlEvent);
+          this.emit('event', {
+            kind: 'event',
+            eventName: 'notification',
+            payload: controlEvent.raw,
+            seq: controlEvent.seq,
+            timestampMs: controlEvent.timestampMs,
+          });
         } else if (controlEvent.kind === 'event') {
           this.emit('event', controlEvent);
         } else {
@@ -1122,6 +1202,281 @@ export class MuseManager extends EventEmitter {
         this.askQueues.delete(queueKey);
       }
     }
+  }
+
+  /**
+   * Sends a WASA-encrypted `hatchMetadataSync` RPC (`ProtocolMessage` type 35) to `@bot`
+   * and awaits the correlated `type: "res"` response matched by `requestId`.
+   */
+  async requestMetadata(
+    method: string,
+    params?: Record<string, unknown>,
+    options: MuseRpcOptions = {},
+  ): Promise<MuseRpcResult> {
+    this.assertNotDestroyed();
+    const requestBytes = encodeHatchMetadataRequest(method, params, options.acceptsGzip ?? true);
+
+    const record = await this.getRootSecret({ botJid: options.botJid ?? this.defaultBotJid });
+    const active = selectActiveRootSecret(record);
+    if (!active) {
+      throw new Error('WASA root_secret record has no valid 32-byte entry');
+    }
+
+    const botJid = options.botJid ?? record.botJid;
+    const senderJid = this.host.ownLid() ?? this.host.ownPn();
+    if (!senderJid) {
+      throw new Error('Missing own LID or PN JID on host');
+    }
+
+    await this.host.ensureBotSession(botJid);
+
+    const requestId = crypto.randomUUID();
+    const stanzaId = this.host.generateStanzaId();
+    const timeoutMs = options.timeoutMs ?? 30_000;
+
+    let cancelRpc!: (err: Error) => void;
+    const responsePromise = new Promise<MuseRpcResult>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const cleanup = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        this.pendingWaiters.delete(fail);
+        this.rpcWaiters.delete(requestId);
+      };
+
+      const fail = (err: Error): void => {
+        cleanup();
+        reject(err);
+      };
+      cancelRpc = fail;
+
+      this.pendingWaiters.add(fail);
+      this.rpcWaiters.set(requestId, (res) => {
+        cleanup();
+        if (res.status === 'error') {
+          reject(
+            new Error(
+              `Hatch RPC "${method}" failed (${res.errorCode ?? 'error'}): ${res.errorMessage ?? 'unknown error'}`,
+            ),
+          );
+          return;
+        }
+        resolve(res);
+      });
+
+      timer = setTimeout(() => {
+        fail(
+          new DOMException(
+            `Timed out waiting for Hatch RPC "${method}" (${requestId}) after ${timeoutMs}ms`,
+            'TimeoutError',
+          ),
+        );
+      }, timeoutMs);
+    });
+
+    void responsePromise.catch(() => {});
+
+    const innerProto = proto.Message.encode({
+      protocolMessage: {
+        type: proto.Message.ProtocolMessage.Type.AI_METADATA_OPERATION,
+        aiMetadataOperation: {
+          hatchMetadataSync: {
+            data: requestBytes,
+            timestampMs: Date.now(),
+            requestId,
+          },
+        },
+      },
+      messageContextInfo: {
+        messageSecret: crypto.randomBytes(32),
+        botMetadata: {
+          timezone: this.defaultTimezone,
+          capabilityMetadata: {
+            capabilities: DEFAULT_CAPABILITIES,
+          },
+        },
+      },
+    }).finish();
+
+    const { encIv, encPayload } = encryptWasaMessage({
+      rootSecret: active.secret,
+      stanzaId,
+      senderLidJid: senderJid,
+      botJid,
+      plaintext: innerProto,
+    });
+
+    const botOuterPadded = encodeWAMessage({
+      secretEncryptedMessage: {
+        targetMessageKey: {
+          remoteJid: botJid,
+          fromMe: true,
+          id: active.id,
+        },
+        encPayload,
+        encIv,
+      },
+    });
+
+    const botEnc = await this.host.encryptSignal(botJid, botOuterPadded);
+    const stanzaContent: MuseBinaryNode[] = [
+      {
+        tag: 'participants',
+        attrs: {},
+        content: [
+          {
+            tag: 'to',
+            attrs: { jid: botJid },
+            content: [
+              { tag: 'enc', attrs: { v: '2', type: botEnc.type }, content: botEnc.ciphertext },
+            ],
+          },
+        ],
+      },
+    ];
+
+    if (botEnc.type === 'pkmsg') {
+      const identity = this.host.getSignedDeviceIdentity();
+      if (!identity) {
+        cancelRpc(new Error('Missing signed device identity for pkmsg stanza'));
+        throw new Error('Missing signed device identity for pkmsg stanza');
+      }
+      stanzaContent.push({
+        tag: 'device-identity',
+        attrs: {},
+        content: identity,
+      });
+    }
+
+    const ackWatcher = this.host.watchAck(stanzaId, options.ackTimeoutMs ?? 15_000);
+    try {
+      await this.host.sendNode({
+        tag: 'message',
+        attrs: {
+          id: stanzaId,
+          to: botJid,
+          type: 'text',
+        },
+        content: stanzaContent,
+      });
+      const ack = await ackWatcher.promise;
+      if (ack.error) {
+        throw new Error(`Muse RPC stanza ${stanzaId} rejected by server (error=${ack.error})`);
+      }
+    } catch (err) {
+      ackWatcher.cancel();
+      cancelRpc(err instanceof Error ? err : new Error(String(err)));
+      throw err;
+    }
+
+    return responsePromise;
+  }
+
+  /** Requests the agent to stream bootstrap sections (`agent.status`, `identity.updated`, `hitl.snapshot`). */
+  async bootstrap(
+    sections: string[] = ['agent.status', 'identity.updated', 'hitl.snapshot'],
+    options: MuseRpcOptions = {},
+  ): Promise<MuseBootstrapEvent> {
+    const res = await this.requestMetadata('channel.bootstrap', { sections }, options);
+    const accepted = Array.isArray(res.body?.accepted)
+      ? res.body.accepted.filter((item): item is string => typeof item === 'string')
+      : [];
+    return {
+      kind: 'channel.bootstrap',
+      status: res.status,
+      accepted,
+      body: res.body,
+      requestId: res.requestId,
+    };
+  }
+
+  /** Triggers `channel.bootstrap(["identity.updated"])` and resolves with the agent's name and avatar descriptors. */
+  async fetchIdentity(options: MuseRpcOptions = {}): Promise<MuseIdentityEvent> {
+    this.assertNotDestroyed();
+    const timeoutMs = options.timeoutMs ?? 30_000;
+
+    let cancelIdentity!: (err: Error) => void;
+    const identityPromise = new Promise<MuseIdentityEvent>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const cleanup = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        this.pendingWaiters.delete(fail);
+        this.off('identity', onIdentity);
+      };
+
+      const fail = (err: Error): void => {
+        cleanup();
+        reject(err);
+      };
+      cancelIdentity = fail;
+
+      const onIdentity = (evt: MuseIdentityEvent): void => {
+        cleanup();
+        resolve(evt);
+      };
+
+      this.pendingWaiters.add(fail);
+      this.on('identity', onIdentity);
+      timer = setTimeout(() => {
+        fail(
+          new DOMException(
+            `Timed out waiting for identity.updated after ${timeoutMs}ms`,
+            'TimeoutError',
+          ),
+        );
+      }, timeoutMs);
+    });
+
+    void identityPromise.catch(() => {});
+
+    try {
+      await this.bootstrap(['identity.updated'], options);
+    } catch (err) {
+      cancelIdentity(err instanceof Error ? err : new Error(String(err)));
+      throw err;
+    }
+
+    return identityPromise;
+  }
+
+  /** Sends a HITL approval decision (`hitl.approval.decide`) to the agent. */
+  async decideApproval(
+    params: MuseDecideApprovalParams,
+    options: MuseRpcOptions = {},
+  ): Promise<MuseRpcResult> {
+    const body: Record<string, unknown> = {
+      approval_id: params.approvalId,
+      decision: params.decision,
+    };
+    if (params.alwaysScope && params.alwaysScope.length > 0) {
+      body.always_scope = params.alwaysScope;
+    }
+    if (params.credentialId && params.credentialId.trim().length > 0) {
+      body.credential_id = params.credentialId;
+    }
+    return this.requestMetadata('hitl.approval.decide', body, options);
+  }
+
+  /** Selects a payment method for a checkout HITL approval (`hitl.payment.select`). */
+  async selectPayment(
+    params: MuseSelectPaymentParams,
+    options: MuseRpcOptions = {},
+  ): Promise<MuseRpcResult> {
+    return this.requestMetadata(
+      'hitl.payment.select',
+      {
+        approval_id: params.approvalId,
+        payment_id: params.paymentId,
+      },
+      { timeoutMs: 10_000, ...options },
+    );
   }
 
   async downloadMedia(

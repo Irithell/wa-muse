@@ -923,4 +923,179 @@ describe('manager', () => {
 
     muse.destroy();
   });
+
+  it('sends WASA-encrypted hatchMetadataSync RPCs, correlates by requestId, and resolves fetchIdentity/HITL', async () => {
+    const fake = createFakeHost();
+    const store = createMemoryMuseKeyStore();
+    await store.set({ 'wasa-root-secret': { default: rootRecord } });
+    const muse = createMuseManager(fake.host, { store });
+
+    const hitlIds: string[] = [];
+    const notifTitles: string[] = [];
+    muse.on('hitl', (evt) => hitlIds.push(evt.approvalId));
+    muse.on('notification', (evt) => {
+      if (evt.title) {
+        notifTitles.push(evt.title);
+      }
+    });
+
+    const emitControl = async (
+      stanzaId: string,
+      obj: Record<string, unknown>,
+      requestId?: string,
+    ): Promise<void> => {
+      const p = proto.Message.encode({
+        protocolMessage: {
+          type: proto.Message.ProtocolMessage.Type.AI_METADATA_OPERATION,
+          aiMetadataOperation: {
+            hatchMetadataSync: {
+              data: Buffer.from(JSON.stringify(obj), 'utf8'),
+              requestId,
+            },
+          },
+        },
+      }).finish();
+      await fake.emitMsmsg({
+        stanzaId,
+        from: botJid,
+        editMode: '',
+        editTargetId: '',
+        encBytes: encryptMsmsgPayload({
+          rootSecret,
+          stanzaId,
+          senderLidJid: selfLid,
+          botJid,
+          plaintext: p,
+        }),
+      });
+    };
+
+    const identityPromise = muse.fetchIdentity({ timeoutMs: 5_000 });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(fake.encryptedCalls.length, 1);
+    assert.equal(fake.encryptedCalls[0]?.jid, botJid);
+    const botOuter = proto.Message.decode(unpadRandomMax16(fake.encryptedCalls[0]!.plaintext));
+    assert.ok(botOuter.secretEncryptedMessage?.encIv && botOuter.secretEncryptedMessage?.encPayload);
+    const rpcInner = proto.Message.decode(
+      decryptWasaMessage({
+        rootSecret,
+        stanzaId: fake.sentNodes[0]!.attrs.id!,
+        senderLidJid: selfLid,
+        botJid,
+        encIv: botOuter.secretEncryptedMessage.encIv,
+        encPayload: botOuter.secretEncryptedMessage.encPayload,
+      }),
+    );
+    const sentSync = rpcInner.protocolMessage?.aiMetadataOperation?.hatchMetadataSync;
+    assert.ok(sentSync?.requestId);
+    assert.ok(sentSync?.data);
+    const sentJson = JSON.parse(Buffer.from(sentSync.data).toString('utf8')) as {
+      type: string;
+      payload: { method: string; params: { sections: string[] } };
+    };
+    assert.equal(sentJson.type, 'req');
+    assert.equal(sentJson.payload.method, 'channel.bootstrap');
+    assert.deepEqual(sentJson.payload.params.sections, ['identity.updated']);
+
+    await emitControl(
+      'RPC_RES_1',
+      {
+        version: 1,
+        type: 'res',
+        payload: {
+          method: 'channel.bootstrap',
+          status: 'ok',
+          body: { accepted: ['identity.updated'] },
+        },
+      },
+      sentSync.requestId,
+    );
+
+    await emitControl('EVT_ID_1', {
+      version: 1,
+      type: 'event',
+      payload: {
+        event: 'identity.updated',
+        payload: {
+          name: 'Muse Agent',
+          avatar: {
+            secure_image: {
+              direct_path: '/v/t62/static',
+              media_key_b64: Buffer.alloc(32, 3).toString('base64'),
+              mime_type: 'image/webp',
+            },
+            secure_video_variants: [
+              {
+                variant: 'working',
+                media: {
+                  direct_path: '/v/t62/working',
+                  media_key_b64: Buffer.alloc(32, 4).toString('base64'),
+                  mime_type: 'video/mp4',
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    const identity = await identityPromise;
+    assert.equal(identity.name, 'Muse Agent');
+    assert.ok(identity.avatarStatic);
+    assert.ok(identity.avatarVideos.working);
+
+    const decidePromise = muse.decideApproval(
+      { approvalId: 'apr-42', decision: 'allow_once' },
+      { timeoutMs: 5_000 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const decideOuter = proto.Message.decode(unpadRandomMax16(fake.encryptedCalls[1]!.plaintext));
+    const decideInner = proto.Message.decode(
+      decryptWasaMessage({
+        rootSecret,
+        stanzaId: fake.sentNodes[1]!.attrs.id!,
+        senderLidJid: selfLid,
+        botJid,
+        encIv: decideOuter.secretEncryptedMessage!.encIv!,
+        encPayload: decideOuter.secretEncryptedMessage!.encPayload!,
+      }),
+    );
+    const decideReqId = decideInner.protocolMessage?.aiMetadataOperation?.hatchMetadataSync?.requestId;
+    assert.ok(decideReqId);
+
+    await emitControl(
+      'RPC_RES_2',
+      {
+        version: 1,
+        type: 'res',
+        payload: {
+          method: 'hitl.approval.decide',
+          status: 'ok',
+          body: { approval: { approval_id: 'apr-42', decision: 'allow_once', status: 'approved' } },
+        },
+      },
+      decideReqId,
+    );
+
+    const decideRes = await decidePromise;
+    assert.equal(decideRes.status, 'ok');
+    assert.equal((decideRes.body?.approval as Record<string, unknown>)?.status, 'approved');
+
+    await emitControl('EVT_HITL_1', {
+      version: 1,
+      type: 'event',
+      payload: { event: 'hitl.approval_record', payload: { approval_id: 'apr-99', status: 'pending' } },
+    });
+    await emitControl('EVT_NOTIF_1', {
+      version: 1,
+      type: 'event',
+      payload: { event: 'notification', payload: { presentation: { title: 'Heads up' } } },
+    });
+
+    assert.deepEqual(hitlIds, ['apr-99']);
+    assert.deepEqual(notifTitles, ['Heads up']);
+
+    muse.destroy();
+  });
 });

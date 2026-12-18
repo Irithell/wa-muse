@@ -25,6 +25,18 @@ export interface MuseMediaDescriptor {
   url?: string;
 }
 
+export type MuseAvatarVideoVariant = 'idle' | 'working' | 'making_something';
+
+export type MuseHitlDecision =
+  | 'allow'
+  | 'allow_once'
+  | 'allow_session'
+  | 'allow_today'
+  | 'allow_always'
+  | 'auto_allow'
+  | 'deny'
+  | 'deny_always';
+
 export interface MuseAgentStatusEvent {
   kind: 'agent.status';
   agentId: string;
@@ -33,6 +45,7 @@ export interface MuseAgentStatusEvent {
   activityCode: string;
   activityText: string;
   activityEmoji?: string;
+  online?: boolean;
   isThread: boolean;
   seq?: number;
   timestampMs?: number;
@@ -40,6 +53,9 @@ export interface MuseAgentStatusEvent {
 
 export interface MuseIdentityEvent {
   kind: 'identity.updated';
+  name?: string;
+  avatarStatic?: MuseMediaDescriptor;
+  avatarVideos: Partial<Record<MuseAvatarVideoVariant, MuseMediaDescriptor>>;
   media: MuseMediaDescriptor[];
   raw: Record<string, unknown>;
 }
@@ -48,7 +64,54 @@ export interface MuseBootstrapEvent {
   kind: 'channel.bootstrap';
   status: string;
   accepted: string[];
+  body?: Record<string, unknown>;
+  errorCode?: string;
+  errorMessage?: string;
   requestId?: string;
+}
+
+export interface MuseRpcResponseEvent {
+  kind: 'rpc.response';
+  method: string;
+  status: string;
+  body?: Record<string, unknown>;
+  errorCode?: string;
+  errorMessage?: string;
+  requestId?: string;
+}
+
+export interface MuseHitlDecisionOption {
+  kind?: string;
+  label?: string;
+  scope?: string;
+  raw: Record<string, unknown>;
+}
+
+export interface MuseHitlApprovalEvent {
+  kind: 'hitl.approval_record';
+  approvalId: string;
+  status?: string;
+  decision?: string;
+  lifecycle?: string;
+  decisionOptions: MuseHitlDecisionOption[];
+  payload?: Record<string, unknown>;
+  seq?: number;
+  timestampMs?: number;
+  raw: Record<string, unknown>;
+}
+
+export interface MuseNotificationEvent {
+  kind: 'notification';
+  notificationId?: string;
+  deduplicationKey?: string;
+  notificationType?: string;
+  sourceSubjectId?: string;
+  title?: string;
+  body?: string;
+  expiresAtMs?: number;
+  seq?: number;
+  timestampMs?: number;
+  raw: Record<string, unknown>;
 }
 
 export interface MuseGenericControlEvent {
@@ -68,6 +131,9 @@ export type MuseControlEvent =
   | MuseAgentStatusEvent
   | MuseIdentityEvent
   | MuseBootstrapEvent
+  | MuseRpcResponseEvent
+  | MuseHitlApprovalEvent
+  | MuseNotificationEvent
   | MuseGenericControlEvent
   | MuseUnknownControlEvent;
 
@@ -84,8 +150,40 @@ export interface MuseRichResponse {
   raw: Record<string, unknown>;
 }
 
+/** Maximum allowed UTF-8 byte length for a `hatchMetadataSync` JSON payload. */
+export const MAX_HATCH_METADATA_SYNC_BYTES = 60_000;
+
 const SENSITIVE_KEY_PATTERN = /media_?key|secret|token|signature/i;
 const utf8Decoder = new TextDecoder('utf-8');
+const utf8Encoder = new TextEncoder();
+
+/** Encodes a `hatchMetadataSync` JSON RPC request envelope and enforces the 60,000-byte protocol limit. */
+export function encodeHatchMetadataRequest(
+  method: string,
+  params?: Record<string, unknown>,
+  acceptsGzip = true,
+): Uint8Array {
+  const payload: Record<string, unknown> = { method };
+  if (params !== undefined) {
+    payload.params = params;
+  }
+  if (acceptsGzip) {
+    payload.accepts_encoding = ['gzip'];
+  }
+  const encoded = utf8Encoder.encode(
+    JSON.stringify({
+      version: 1,
+      type: 'req',
+      payload,
+    }),
+  );
+  if (encoded.length > MAX_HATCH_METADATA_SYNC_BYTES) {
+    throw new Error(
+      `Hatch metadata request "${method}" (${encoded.length} bytes) exceeds ${MAX_HATCH_METADATA_SYNC_BYTES}-byte limit`,
+    );
+  }
+  return encoded;
+}
 
 function isBaileysMediaType(value: string): value is MediaType {
   return Object.prototype.hasOwnProperty.call(MEDIA_HKDF_KEY_MAPPING, value);
@@ -485,6 +583,166 @@ export function parseRichResponsePayload(plaintext: Uint8Array): MuseRichRespons
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isAvatarVideoVariant(value: string): value is MuseAvatarVideoVariant {
+  return value === 'idle' || value === 'working' || value === 'making_something';
+}
+
+function decodeResponseBody(
+  envelopePayload: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (envelopePayload.body_encoding === 'gzip' && typeof envelopePayload.body === 'string') {
+    try {
+      const gunzipped = zlib.gunzipSync(Buffer.from(envelopePayload.body, 'base64'));
+      const parsed = JSON.parse(utf8Decoder.decode(gunzipped)) as unknown;
+      return isPlainObject(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (isPlainObject(envelopePayload.body)) {
+    return envelopePayload.body;
+  }
+  return undefined;
+}
+
+function parseIdentityEvent(inner: Record<string, unknown>): MuseIdentityEvent {
+  const avatar = isPlainObject(inner.avatar) ? inner.avatar : null;
+  let avatarStatic: MuseMediaDescriptor | undefined;
+  const avatarVideos: Partial<Record<MuseAvatarVideoVariant, MuseMediaDescriptor>> = {};
+
+  if (avatar && isPlainObject(avatar.secure_image)) {
+    avatarStatic =
+      buildMediaDescriptor(avatar.secure_image, { kind: 'avatar', origin: 'identity' }) ??
+      undefined;
+  }
+
+  if (avatar && Array.isArray(avatar.secure_video_variants)) {
+    for (const item of avatar.secure_video_variants) {
+      if (!isPlainObject(item) || typeof item.variant !== 'string') {
+        continue;
+      }
+      if (!isAvatarVideoVariant(item.variant)) {
+        continue;
+      }
+      const mediaObj = isPlainObject(item.media) ? item.media : item;
+      const descriptor = buildMediaDescriptor(mediaObj, { kind: 'avatar', origin: 'identity' });
+      if (descriptor) {
+        avatarVideos[item.variant] = descriptor;
+      }
+    }
+  } else if (avatar && isPlainObject(avatar.secure_video_variants)) {
+    for (const [variant, value] of Object.entries(avatar.secure_video_variants)) {
+      if (!isAvatarVideoVariant(variant) || !isPlainObject(value)) {
+        continue;
+      }
+      const mediaObj = isPlainObject(value.media) ? value.media : value;
+      const descriptor = buildMediaDescriptor(mediaObj, { kind: 'avatar', origin: 'identity' });
+      if (descriptor) {
+        avatarVideos[variant] = descriptor;
+      }
+    }
+  }
+
+  if (avatar && isPlainObject(avatar.states)) {
+    for (const [variant, value] of Object.entries(avatar.states)) {
+      if (!isAvatarVideoVariant(variant) || !isPlainObject(value) || avatarVideos[variant]) {
+        continue;
+      }
+      const mediaObj = isPlainObject(value.secure_video) ? value.secure_video : value;
+      const descriptor = buildMediaDescriptor(mediaObj, { kind: 'avatar', origin: 'identity' });
+      if (descriptor) {
+        avatarVideos[variant] = descriptor;
+      }
+    }
+  }
+
+  return {
+    kind: 'identity.updated',
+    name: typeof inner.name === 'string' ? inner.name : undefined,
+    avatarStatic,
+    avatarVideos,
+    media: extractEmbeddedMedia(inner, { kind: 'avatar', origin: 'identity' }),
+    raw: inner,
+  };
+}
+
+function parseHitlApprovalEvent(
+  inner: Record<string, unknown>,
+  envelopePayload: Record<string, unknown>,
+): MuseHitlApprovalEvent {
+  const record = isPlainObject(inner.record)
+    ? inner.record
+    : isPlainObject(inner.approval_record)
+      ? inner.approval_record
+      : isPlainObject(inner.approval)
+        ? inner.approval
+        : inner;
+
+  const decisionOptions: MuseHitlDecisionOption[] = Array.isArray(record.decision_options)
+    ? record.decision_options
+        .filter((item): item is Record<string, unknown> => isPlainObject(item))
+        .map((item) => ({
+          kind: typeof item.kind === 'string' ? item.kind : undefined,
+          label:
+            typeof item.label_text === 'string'
+              ? item.label_text
+              : typeof item.label === 'string'
+                ? item.label
+                : undefined,
+          scope: typeof item.scope === 'string' ? item.scope : undefined,
+          raw: item,
+        }))
+    : [];
+
+  return {
+    kind: 'hitl.approval_record',
+    approvalId: typeof record.approval_id === 'string' ? record.approval_id : '',
+    status: typeof record.status === 'string' ? record.status : undefined,
+    decision: typeof record.decision === 'string' ? record.decision : undefined,
+    lifecycle: typeof record.lifecycle === 'string' ? record.lifecycle : undefined,
+    decisionOptions,
+    payload: isPlainObject(record.payload) ? record.payload : undefined,
+    seq: typeof envelopePayload.seq === 'number' ? envelopePayload.seq : undefined,
+    timestampMs: typeof envelopePayload.ts_ms === 'number' ? envelopePayload.ts_ms : undefined,
+    raw: inner,
+  };
+}
+
+function parseNotificationEvent(
+  inner: Record<string, unknown>,
+  envelopePayload: Record<string, unknown>,
+): MuseNotificationEvent {
+  const presentation = isPlainObject(inner.presentation) ? inner.presentation : null;
+  return {
+    kind: 'notification',
+    notificationId:
+      typeof inner.channel_notification_id === 'string'
+        ? inner.channel_notification_id
+        : undefined,
+    deduplicationKey:
+      typeof inner.deduplication_key === 'string' ? inner.deduplication_key : undefined,
+    notificationType:
+      typeof inner.channel_notification_type === 'string'
+        ? inner.channel_notification_type
+        : undefined,
+    sourceSubjectId:
+      typeof inner.source_subject_id === 'string' ? inner.source_subject_id : undefined,
+    title: typeof presentation?.title === 'string' ? presentation.title : undefined,
+    body: typeof presentation?.body === 'string' ? presentation.body : undefined,
+    expiresAtMs:
+      typeof inner.notification_expires_at_ms === 'number'
+        ? inner.notification_expires_at_ms
+        : undefined,
+    seq: typeof envelopePayload.seq === 'number' ? envelopePayload.seq : undefined,
+    timestampMs: typeof envelopePayload.ts_ms === 'number' ? envelopePayload.ts_ms : undefined,
+    raw: inner,
+  };
+}
+
 /** Parses `protocolMessage.aiMetadataOperation.hatchMetadataSync` JSON control and telemetry events. */
 export function parseControlEventMessage(message: proto.IMessage): MuseControlEvent | null {
   const sync = message.protocolMessage?.aiMetadataOperation?.hatchMetadataSync;
@@ -495,41 +753,73 @@ export function parseControlEventMessage(message: proto.IMessage): MuseControlEv
   let raw: Record<string, unknown>;
   try {
     const parsed = JSON.parse(utf8Decoder.decode(sync.data)) as unknown;
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (!isPlainObject(parsed)) {
       return null;
     }
-    raw = parsed as Record<string, unknown>;
+    raw = parsed;
   } catch {
     return null;
   }
 
-  const envelopePayload =
-    raw.payload !== null && typeof raw.payload === 'object'
-      ? (raw.payload as Record<string, unknown>)
-      : null;
+  const envelopePayload = isPlainObject(raw.payload) ? raw.payload : null;
 
-  if (raw.type === 'res' && envelopePayload?.method === 'channel.bootstrap') {
-    const body =
-      envelopePayload.body !== null && typeof envelopePayload.body === 'object'
-        ? (envelopePayload.body as Record<string, unknown>)
-        : null;
-    const accepted = Array.isArray(body?.accepted)
-      ? body.accepted.filter((item): item is string => typeof item === 'string')
-      : [];
+  if (raw.type === 'res' && envelopePayload && typeof envelopePayload.method === 'string') {
+    const method = envelopePayload.method;
+    const status =
+      typeof envelopePayload.status === 'string'
+        ? envelopePayload.status
+        : typeof raw.status === 'string'
+          ? raw.status
+          : 'unknown';
+    const body = decodeResponseBody(envelopePayload);
+    const errorCode =
+      typeof envelopePayload.error_code === 'string' ? envelopePayload.error_code : undefined;
+    const errorMessage =
+      typeof envelopePayload.error_message === 'string' ? envelopePayload.error_message : undefined;
+    const requestId = sync.requestId ?? undefined;
+
+    if (method === 'channel.bootstrap') {
+      const accepted = Array.isArray(body?.accepted)
+        ? body.accepted.filter((item): item is string => typeof item === 'string')
+        : [];
+      return {
+        kind: 'channel.bootstrap',
+        status,
+        accepted,
+        body,
+        errorCode,
+        errorMessage,
+        requestId,
+      };
+    }
+
     return {
-      kind: 'channel.bootstrap',
-      status: typeof raw.status === 'string' ? raw.status : 'unknown',
-      accepted,
-      requestId: sync.requestId ?? undefined,
+      kind: 'rpc.response',
+      method,
+      status,
+      body,
+      errorCode,
+      errorMessage,
+      requestId,
     };
   }
 
   if (raw.type === 'event' && envelopePayload) {
     const eventName = envelopePayload.event;
-    const inner =
-      envelopePayload.payload !== null && typeof envelopePayload.payload === 'object'
-        ? (envelopePayload.payload as Record<string, unknown>)
-        : null;
+    let inner: Record<string, unknown> | null = isPlainObject(envelopePayload.payload)
+      ? envelopePayload.payload
+      : null;
+
+    if (!inner && typeof envelopePayload.payload === 'string') {
+      try {
+        const parsedInner = JSON.parse(envelopePayload.payload) as unknown;
+        if (isPlainObject(parsedInner)) {
+          inner = parsedInner;
+        }
+      } catch {
+        inner = null;
+      }
+    }
 
     if (eventName === 'agent.status' && inner) {
       return {
@@ -540,6 +830,7 @@ export function parseControlEventMessage(message: proto.IMessage): MuseControlEv
         activityCode: typeof inner.activity_code === 'string' ? inner.activity_code : '',
         activityText: typeof inner.activity_text === 'string' ? inner.activity_text : '',
         activityEmoji: typeof inner.activity_emoji === 'string' ? inner.activity_emoji : undefined,
+        online: typeof inner.online === 'boolean' ? inner.online : undefined,
         isThread: Boolean(inner.is_thread),
         seq: typeof envelopePayload.seq === 'number' ? envelopePayload.seq : undefined,
         timestampMs:
@@ -548,11 +839,15 @@ export function parseControlEventMessage(message: proto.IMessage): MuseControlEv
     }
 
     if (eventName === 'identity.updated' && inner) {
-      return {
-        kind: 'identity.updated',
-        media: extractEmbeddedMedia(inner, { kind: 'avatar', origin: 'identity' }),
-        raw: inner,
-      };
+      return parseIdentityEvent(inner);
+    }
+
+    if (eventName === 'hitl.approval_record' && inner) {
+      return parseHitlApprovalEvent(inner, envelopePayload);
+    }
+
+    if (eventName === 'notification' && inner) {
+      return parseNotificationEvent(inner, envelopePayload);
     }
 
     if (typeof eventName === 'string' && inner) {
