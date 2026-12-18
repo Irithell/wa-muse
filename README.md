@@ -135,7 +135,9 @@ for await (const chunk of muse.askStream('Explain WASA in two sentences', { time
 | `connection.update` | — | `{ connected: boolean }` | Socket open/close state from the attached host. |
 | — | `ready` | `WasaRootSecretRecord` | Active 32-byte WASA `root_secret` captured from SyncD field `89`. |
 | — | `bootstrap` | `MuseBootstrapEvent` | `channel.bootstrap` response listing accepted event streams. |
-| — | `event` | `MuseGenericControlEvent` | Other Hatch control events (`hitl.approval_record`, `notification`, etc.). |
+| — | `hitl` | `MuseHitlApprovalEvent` | HITL approval request/update (`approvalId`, `status`, `decisionOptions`, `payload`). |
+| — | `notification` | `MuseNotificationEvent` | In-channel agent notification (`title`, `body`, `notificationType`, `expiresAtMs`). |
+| — | `event` | `MuseGenericControlEvent` | Other Hatch control events (`activity.updated`, `browser_task.presentation`, `ideas.snapshot`, etc.). |
 | — | `receipt` | `StanzaAckEvent` | Delivery and `read` receipts from `@bot`. |
 | — | `debug` | `MuseDebugEvent` | Sanitized diagnostic reasons for dropped/unhandled stanzas (`no_root_secret`, `decrypt_failed`, `unknown_control_event`, etc.). Zero overhead when no listener is attached. |
 | — | `error` | `Error` | Asynchronous errors raised while handling incoming stanzas. |
@@ -164,6 +166,38 @@ Available download helpers:
 - `muse.downloadMedia(desc, { maxBytes?, verifyHash?, signal? })` -> `Promise<Uint8Array>`
 - `muse.downloadMediaStream(desc, { maxBytes?, signal? })` -> `Promise<Readable>`
 - `muse.downloadMediaToFile(desc, filePath, { maxBytes?, verifyHash?, signal? })` -> `Promise<{ bytesWritten, sha256 }>` (deletes partial files automatically on hash mismatch, size limit, or abort)
+
+## Metadata RPCs, Identity & HITL
+
+Request agent metadata and act on HITL approvals on demand over WASA-encrypted `hatchMetadataSync` (`ProtocolMessage` type `35`):
+
+```ts
+// Pull agent name, static avatar, and animated video variants (idle, working, making_something) on demand
+const identity = await muse.fetchIdentity()
+console.log(identity.name, Object.keys(identity.avatarVideos))
+if (identity.avatarStatic) {
+  const webpBytes = await muse.downloadMedia(identity.avatarStatic)
+}
+
+// Bootstrap agent status, identity, and pending HITL approvals
+const boot = await muse.bootstrap(['agent.status', 'identity.updated', 'hitl.snapshot'])
+
+// Respond to an incoming HITL approval request
+muse.on('hitl', async (approval) => {
+  await muse.decideApproval({
+    approvalId: approval.approvalId,
+    decision: 'allow_once',
+  })
+})
+```
+
+Available RPC helpers:
+
+- `muse.requestMetadata(method, params?, options?)` -> `Promise<MuseRpcResult>` (60,000-byte limit, `requestId` correlation, gzip response support)
+- `muse.bootstrap(sections?, options?)` -> `Promise<MuseBootstrapEvent>`
+- `muse.fetchIdentity(options?)` -> `Promise<MuseIdentityEvent>`
+- `muse.decideApproval({ approvalId, decision, alwaysScope?, credentialId? }, options?)` -> `Promise<MuseRpcResult>`
+- `muse.selectPayment({ approvalId, paymentId }, options?)` -> `Promise<MuseRpcResult>`
 
 ## Linked Channel Status & GraphQL `doc_id` Overrides
 

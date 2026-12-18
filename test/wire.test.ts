@@ -6,7 +6,9 @@ import zlib from 'node:zlib';
 import { describe, it } from 'node:test';
 import { proto } from 'baileys';
 import {
+  encodeHatchMetadataRequest,
   extractEmbeddedMedia,
+  MAX_HATCH_METADATA_SYNC_BYTES,
   parseControlEventPayload,
   parseRichResponsePayload,
   sanitizeLogPayload,
@@ -242,15 +244,122 @@ describe('wire', () => {
         type: 'event',
         payload: {
           event: 'hitl.approval_record',
-          payload: { approval_id: 'apr-1' },
+          payload: {
+            record: {
+              approval_id: 'apr-1',
+              status: 'pending',
+              decision_options: [{ kind: 'allow_once', label_text: 'Allow once' }],
+            },
+          },
           seq: 42,
         },
       }),
     );
     assert.ok(hitlEvt);
-    assert.equal(hitlEvt.kind, 'event');
-    assert.equal(hitlEvt.eventName, 'hitl.approval_record');
+    assert.equal(hitlEvt.kind, 'hitl.approval_record');
+    assert.equal(hitlEvt.approvalId, 'apr-1');
+    assert.equal(hitlEvt.status, 'pending');
+    assert.equal(hitlEvt.decisionOptions[0]?.kind, 'allow_once');
     assert.equal(hitlEvt.seq, 42);
+  });
+
+  it('encodes hatchMetadataSync requests, enforces 60KB limit, decodes gzip RPC bodies, and parses notification/activity/identity fields', () => {
+    const reqBytes = encodeHatchMetadataRequest('channel.bootstrap', {
+      sections: ['identity.updated'],
+    });
+    const reqObj = JSON.parse(Buffer.from(reqBytes).toString('utf8')) as {
+      version: number;
+      type: string;
+      payload: { method: string; params: { sections: string[] }; accepts_encoding: string[] };
+    };
+    assert.equal(reqObj.version, 1);
+    assert.equal(reqObj.type, 'req');
+    assert.equal(reqObj.payload.method, 'channel.bootstrap');
+    assert.deepEqual(reqObj.payload.params.sections, ['identity.updated']);
+    assert.deepEqual(reqObj.payload.accepts_encoding, ['gzip']);
+
+    assert.throws(
+      () =>
+        encodeHatchMetadataRequest('channel.bootstrap', {
+          huge: 'x'.repeat(MAX_HATCH_METADATA_SYNC_BYTES),
+        }),
+      /60000-byte limit/,
+    );
+
+    const wrap = (obj: Record<string, unknown>, requestId?: string): Uint8Array =>
+      proto.Message.encode({
+        protocolMessage: {
+          type: proto.Message.ProtocolMessage.Type.AI_METADATA_OPERATION,
+          aiMetadataOperation: {
+            hatchMetadataSync: {
+              data: Buffer.from(JSON.stringify(obj), 'utf8'),
+              requestId,
+            },
+          },
+        },
+      }).finish();
+
+    const gzipBody = zlib
+      .gzipSync(Buffer.from(JSON.stringify({ approval: { approval_id: 'apr-9', status: 'approved' } }), 'utf8'))
+      .toString('base64');
+    const rpcRes = parseControlEventPayload(
+      wrap(
+        {
+          version: 1,
+          type: 'res',
+          payload: {
+            method: 'hitl.approval.decide',
+            status: 'ok',
+            body_encoding: 'gzip',
+            body: gzipBody,
+          },
+        },
+        'req-gz-1',
+      ),
+    );
+    assert.ok(rpcRes && rpcRes.kind === 'rpc.response');
+    assert.equal(rpcRes.method, 'hitl.approval.decide');
+    assert.equal(rpcRes.requestId, 'req-gz-1');
+    assert.deepEqual(rpcRes.body, { approval: { approval_id: 'apr-9', status: 'approved' } });
+
+    const notifEvt = parseControlEventPayload(
+      wrap({
+        version: 1,
+        type: 'event',
+        payload: {
+          event: 'notification',
+          payload: {
+            channel_notification_id: 'notif-1',
+            channel_notification_type: 'approval',
+            presentation: { title: 'Approval needed', body: 'Confirm action' },
+          },
+        },
+      }),
+    );
+    assert.ok(notifEvt && notifEvt.kind === 'notification');
+    assert.equal(notifEvt.notificationId, 'notif-1');
+    assert.equal(notifEvt.title, 'Approval needed');
+
+    const activityEvt = parseControlEventPayload(
+      wrap({
+        version: 1,
+        type: 'event',
+        payload: {
+          event: 'activity.updated',
+          payload: JSON.stringify({ state: 'running' }),
+        },
+      }),
+    );
+    assert.ok(activityEvt && activityEvt.kind === 'event');
+    assert.equal(activityEvt.eventName, 'activity.updated');
+    assert.deepEqual(activityEvt.payload, { state: 'running' });
+
+    const identityFixture = loadFixture<Record<string, unknown>>('identity-updated.json');
+    const parsedId = parseControlEventPayload(wrap(identityFixture));
+    assert.ok(parsedId && parsedId.kind === 'identity.updated');
+    assert.equal(parsedId.name, 'Fixture Muse');
+    assert.ok(parsedId.avatarStatic);
+    assert.ok(parsedId.avatarVideos.idle);
   });
 
   it('preserves all Baileys MediaType values and rejects non-whatsapp.net URLs', () => {

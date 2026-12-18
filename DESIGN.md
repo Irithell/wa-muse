@@ -33,7 +33,8 @@ All protocol logic (`crypto.ts`, `syncd.ts`, `wire.ts`, `graphql.ts`, `media.ts`
 - **Outbound (`Companion -> @bot`):** The inner `proto.Message` (`conversation`, `imageMessage`, `documentMessage`, `audioMessage`, or `videoMessage` + `botMetadata.{timezone,capabilityMetadata}`) is encrypted with AES-256-GCM into `proto.Message.secretEncryptedMessage`, then Signal-encrypted for `<botJid>` (with `<device-identity>` attached on `pkmsg`, `type="media"` and `<enc mediatype="...">` for media stanzas). Simultaneously, a plaintext `deviceSentMessage` containing the inner message without `secretEncryptedMessage` is Signal-encrypted for the user's own primary device so the official client renders the sent message cleanly without a compatibility tombstone.
 - **Inbound (`@bot -> Companion`):** Arrives in `<enc v="2" type="msmsg">` carrying a `proto.MessageSecretMessage` (`version = 2`, 12-byte IV, AES-256-GCM ciphertext + 16-byte tag).
   - **Padding behavior (live-verified):** Live Muse `msmsg` payloads are unpadded raw protobufs (e.g., trailing ASCII `'4'` = `0x34`). Baileys' `unpadRandomMax16` blindly strips `buf[buf.length - 1]` bytes and corrupts live Muse replies; `decryptMsmsgPayload` therefore keeps `stripValidPkcs7Padding`, which strips valid 1..16-byte PKCS#7 padding when present and preserves unpadded protobufs.
-  - `protocolMessage.aiMetadataOperation.hatchMetadataSync.data` -> Hatch JSON control/telemetry events (`agent.status`, `identity.updated`, `channel.bootstrap`, `hitl.approval_record`, etc.).
+  - `protocolMessage.aiMetadataOperation.hatchMetadataSync.data` -> Hatch JSON control/telemetry events (`agent.status`, `identity.updated`, `channel.bootstrap`, `hitl.approval_record`, `notification`, `activity.updated`, `browser_task.presentation`, `ideas.snapshot`) and correlated RPC responses (`type: "res"`, with optional `body_encoding: "gzip"`).
+  - Client-initiated RPCs (`channel.bootstrap`, `hitl.approval.decide`, `hitl.payment.select`) are encoded as `ProtocolMessage(type = AI_METADATA_OPERATION (35))` with `HatchMetadataSync { data, timestampMs, requestId }` (enforcing the 60,000-byte protocol cap) and sealed in WASA `SecretEncryptedMessage` for `@bot`.
   - `richResponseMessage.unifiedResponse.{data,gzipData}` (and `protocolMessage.editedMessage.richResponseMessage`) -> streaming text sections and `passthrough_payload.jarvis_envelope` (`stream_event_row` + `file_metadata[*].encrypted_media`).
 
 ### Verified protocol semantics (P1.8)
@@ -55,5 +56,5 @@ All protocol logic (`crypto.ts`, `syncd.ts`, `wire.ts`, `graphql.ts`, `media.ts`
 ### Known boundaries (deferred to Phase 2+)
 
 - Control/Data Plane VM tunnel (`HatchGenAbraAccessTokenMutation` -> `hatch-api.meta.ai/hatch/fetch_vms` -> `/v1/noise` for retroactive `/api/chats/list` and `/fs/*` workspace access).
-- Client-initiated WASA RPCs (`channel.bootstrap`, `hitl.approval.decide`, `hitl.payment.select` over `hatchMetadataSync`).
+- Additional WWW GraphQL account/profile/quota queries (`WassBotProfileQuery`, `HatchContactsMuseStatusQuery`, `HatchSubscriptionGetMutation`).
 - Upstream Baileys hook proposal for unknown SyncD `SyncActionValue` fields and `msmsg` bot message handlers.
