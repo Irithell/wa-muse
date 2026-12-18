@@ -3,3 +3,4 @@ dist/
 .auth/
 *.tgz
 *.log
+package-lock.json
