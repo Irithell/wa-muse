@@ -17,7 +17,7 @@ All protocol logic (`crypto.ts`, `syncd.ts`, `wire.ts`, `graphql.ts`, `media.ts`
 | `ensureBotSession(botJid)` | `validateSession(botJid)` -> `<iq xmlns="encrypt" type="get"><key><user jid="...@bot"/></key></iq>` + `parseAndInjectE2ESessions` |
 | `encryptSignal(jid, data)` | `signalRepository.encryptMessage` |
 | `watchAck(stanzaId, timeoutMs)` | `ws.on('TAG:' + stanzaId)` + `connection.update` cleanup + `DOMException('TimeoutError')` |
-| `resyncAppState(force)` | `sock.resyncAppState(ALL_WA_PATCH_NAMES, force)` (tracks per-host active resync window) |
+| `resyncAppState(force)` | resets `app-state-sync-version` for `ALL_WA_PATCH_NAMES` when `force = true` (forcing full snapshot download on already-synced sessions), then calls `sock.resyncAppState(ALL_WA_PATCH_NAMES, force)` while tracking the host's active resync window |
 | `downloadMmsStream(request)` / `downloadMms(request)` | `downloadContentFromMessage` |
 | `onMsmsg` / `onReceipt` | `ws.on('CB:message')` / `ws.on('CB:receipt')` filtered to `@bot`, returning disposers |
 | `onSyncDRootSecret` | ref-counted observer on `proto.SyncActionData.decode` extracting `SyncActionValue` field `89`, gated by the host's `resyncAppState` window |

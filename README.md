@@ -109,7 +109,7 @@ for await (const chunk of muse.askStream('Explain WASA in two sentences', { time
 
 ## Events (`muse.ev` and `MuseManager`)
 
-`muse.ev` exposes Baileys-style typed events in parallel with `MuseManager`'s direct `EventEmitter` events:
+`muse.ev` exposes typed lifecycle and message events in parallel with `MuseManager`'s direct `EventEmitter` events:
 
 | `muse.ev` event | Direct event | Payload | Description |
 | --- | --- | --- | --- |

@@ -235,7 +235,7 @@ export class MuseManager extends EventEmitter {
   private cachedRootSecret: WasaRootSecretRecord | null = null;
   private destroyed = false;
 
-  /** Typed Baileys-style event emitter (`messages.upsert`, `messages.update`, `agent.status`, `agent.identity`, `connection.update`). */
+  /** Typed event emitter (`messages.upsert`, `messages.update`, `agent.status`, `agent.identity`, `connection.update`). */
   public readonly ev: MuseEventEmitter;
 
   constructor(host: MuseHost, options: MuseManagerOptions = {}) {
