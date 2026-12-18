@@ -87,12 +87,27 @@ await start()
 
 Sends a WASA end-to-end encrypted message to the linked `@bot` JID (`SecretEncryptedMessage` inside Signal) and simultaneously sends a plaintext `deviceSentMessage` to your own primary device so the official WhatsApp client renders the message cleanly without a compatibility tombstone. `sendText(text, options)` is an alias for `sendMessage({ text }, options)`.
 
+`sendMessage()`, `ask()`, and `askStream()` support text as well as outbound MMS media (`image`, `document`, `audio` / `ptt`, and `video`):
+
 ```ts
 const sent = await muse.sendMessage(
   { text: 'Summarize my last note' },
   { timezone: 'UTC', ackTimeoutMs: 15_000, syncOwnDevice: true },
 )
 console.log(sent.stanzaId, sent.botJid, sent.ack)
+
+const imgReply = await muse.ask({
+  image: pngBytes,
+  mimetype: 'image/png',
+  caption: 'Describe this image in one sentence.',
+})
+
+const docReply = await muse.ask({
+  document: txtBytes,
+  mimetype: 'text/plain',
+  fileName: 'notes.txt',
+  caption: 'Summarize this file.',
+})
 ```
 
 ### `muse.ask(text, options?)` & `muse.askStream(text, options?)`

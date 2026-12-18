@@ -24,6 +24,8 @@ import {
   downloadMuseMedia,
   downloadMuseMediaStream,
   downloadMuseMediaToFile,
+  validateMmsUploadResult,
+  validateOutboundMedia,
   type DownloadMuseMediaFileResult,
   type DownloadMuseMediaOptions,
   type DownloadMuseMediaStreamOptions,
@@ -80,7 +82,34 @@ export interface MuseMessage {
   status: 'streaming' | 'final';
 }
 
-export type MuseMessageContent = { text: string };
+export type MuseMessageContent =
+  | { text: string }
+  | {
+      image: Uint8Array;
+      mimetype?: string;
+      caption?: string;
+      width?: number;
+      height?: number;
+    }
+  | {
+      document: Uint8Array;
+      mimetype: string;
+      fileName: string;
+      caption?: string;
+    }
+  | {
+      audio: Uint8Array;
+      mimetype?: string;
+      ptt?: boolean;
+      seconds?: number;
+    }
+  | {
+      video: Uint8Array;
+      mimetype?: string;
+      caption?: string;
+      seconds?: number;
+      gifPlayback?: boolean;
+    };
 
 export interface MuseEvEvents {
   'messages.upsert': [payload: { messages: MuseMessage[]; type: 'notify' }];
@@ -142,6 +171,8 @@ export interface MuseSendTextOptions {
   botJid?: string;
   timezone?: string;
   ackTimeoutMs?: number;
+  mediaUploadTimeoutMs?: number;
+  maxMediaBytes?: number;
   capabilities?: proto.BotCapabilityMetadata.BotCapabilityType[];
   syncOwnDevice?: boolean;
 }
@@ -561,12 +592,145 @@ export class MuseManager extends EventEmitter {
     });
   }
 
+  private async buildOutboundPayload(
+    content: MuseMessageContent,
+    options: MuseSendTextOptions,
+  ): Promise<{
+    messageFields: proto.IMessage;
+    stanzaType: 'text' | 'media';
+    encMediaType?: string;
+  }> {
+    if ('text' in content) {
+      return {
+        messageFields: { conversation: content.text },
+        stanzaType: 'text',
+      };
+    }
+
+    if ('image' in content) {
+      const mimetype = content.mimetype ?? 'image/jpeg';
+      validateOutboundMedia(content.image, mimetype, options.maxMediaBytes);
+      const uploaded = await this.host.uploadMms({
+        bytes: content.image,
+        mediaType: 'image',
+        timeoutMs: options.mediaUploadTimeoutMs,
+      });
+      validateMmsUploadResult(uploaded);
+      return {
+        messageFields: {
+          imageMessage: {
+            url: uploaded.mediaUrl,
+            directPath: uploaded.directPath,
+            mimetype,
+            caption: content.caption,
+            width: content.width,
+            height: content.height,
+            fileSha256: uploaded.fileSha256,
+            fileEncSha256: uploaded.fileEncSha256,
+            fileLength: uploaded.fileLength,
+            mediaKey: uploaded.mediaKey,
+            mediaKeyTimestamp: uploaded.mediaKeyTimestamp,
+          },
+        },
+        stanzaType: 'media',
+        encMediaType: 'image',
+      };
+    }
+
+    if ('document' in content) {
+      validateOutboundMedia(content.document, content.mimetype, options.maxMediaBytes);
+      const uploaded = await this.host.uploadMms({
+        bytes: content.document,
+        mediaType: 'document',
+        timeoutMs: options.mediaUploadTimeoutMs,
+      });
+      validateMmsUploadResult(uploaded);
+      return {
+        messageFields: {
+          documentMessage: {
+            url: uploaded.mediaUrl,
+            directPath: uploaded.directPath,
+            mimetype: content.mimetype,
+            fileName: content.fileName,
+            title: content.fileName,
+            caption: content.caption,
+            fileSha256: uploaded.fileSha256,
+            fileEncSha256: uploaded.fileEncSha256,
+            fileLength: uploaded.fileLength,
+            mediaKey: uploaded.mediaKey,
+            mediaKeyTimestamp: uploaded.mediaKeyTimestamp,
+          },
+        },
+        stanzaType: 'media',
+        encMediaType: 'document',
+      };
+    }
+
+    if ('audio' in content) {
+      const isPtt = Boolean(content.ptt);
+      const mimetype = content.mimetype ?? (isPtt ? 'audio/ogg; codecs=opus' : 'audio/mpeg');
+      const mediaType = isPtt ? 'ptt' : 'audio';
+      validateOutboundMedia(content.audio, mimetype, options.maxMediaBytes);
+      const uploaded = await this.host.uploadMms({
+        bytes: content.audio,
+        mediaType,
+        timeoutMs: options.mediaUploadTimeoutMs,
+      });
+      validateMmsUploadResult(uploaded);
+      return {
+        messageFields: {
+          audioMessage: {
+            url: uploaded.mediaUrl,
+            directPath: uploaded.directPath,
+            mimetype,
+            ptt: isPtt,
+            seconds: content.seconds,
+            fileSha256: uploaded.fileSha256,
+            fileEncSha256: uploaded.fileEncSha256,
+            fileLength: uploaded.fileLength,
+            mediaKey: uploaded.mediaKey,
+            mediaKeyTimestamp: uploaded.mediaKeyTimestamp,
+          },
+        },
+        stanzaType: 'media',
+        encMediaType: mediaType,
+      };
+    }
+
+    const mimetype = content.mimetype ?? 'video/mp4';
+    validateOutboundMedia(content.video, mimetype, options.maxMediaBytes);
+    const uploaded = await this.host.uploadMms({
+      bytes: content.video,
+      mediaType: 'video',
+      timeoutMs: options.mediaUploadTimeoutMs,
+    });
+    validateMmsUploadResult(uploaded);
+    return {
+      messageFields: {
+        videoMessage: {
+          url: uploaded.mediaUrl,
+          directPath: uploaded.directPath,
+          mimetype,
+          caption: content.caption,
+          seconds: content.seconds,
+          gifPlayback: content.gifPlayback,
+          fileSha256: uploaded.fileSha256,
+          fileEncSha256: uploaded.fileEncSha256,
+          fileLength: uploaded.fileLength,
+          mediaKey: uploaded.mediaKey,
+          mediaKeyTimestamp: uploaded.mediaKeyTimestamp,
+        },
+      },
+      stanzaType: 'media',
+      encMediaType: 'video',
+    };
+  }
+
   async sendMessage(
     content: MuseMessageContent,
     options: MuseSendTextOptions = {},
   ): Promise<MuseSentMessage> {
     this.assertNotDestroyed();
-    const text = content.text;
 
     const record = await this.getRootSecret({ botJid: options.botJid ?? this.defaultBotJid });
     const active = selectActiveRootSecret(record);
@@ -583,10 +747,14 @@ export class MuseManager extends EventEmitter {
     }
 
     await this.host.ensureBotSession(botJid);
+    const { messageFields, stanzaType, encMediaType } = await this.buildOutboundPayload(
+      content,
+      options,
+    );
 
     const stanzaId = this.host.generateStanzaId();
     const innerProto = proto.Message.encode({
-      conversation: text,
+      ...messageFields,
       messageContextInfo: {
         messageSecret: crypto.randomBytes(32),
         botMetadata: {
@@ -619,11 +787,15 @@ export class MuseManager extends EventEmitter {
     });
 
     const botEnc = await this.host.encryptSignal(botJid, botOuterPadded);
+    const botEncAttrs: Record<string, string> = { v: '2', type: botEnc.type };
+    if (encMediaType) {
+      botEncAttrs.mediatype = encMediaType;
+    }
     const participants: MuseBinaryNode[] = [
       {
         tag: 'to',
         attrs: { jid: botJid },
-        content: [{ tag: 'enc', attrs: { v: '2', type: botEnc.type }, content: botEnc.ciphertext }],
+        content: [{ tag: 'enc', attrs: botEncAttrs, content: botEnc.ciphertext }],
       },
     ];
 
@@ -642,19 +814,21 @@ export class MuseManager extends EventEmitter {
         const dsmPadded = encodeWAMessage({
           deviceSentMessage: {
             destinationJid: botJid,
-            message: { conversation: text },
+            message: messageFields,
           },
         });
         const ownEnc = await this.host.encryptSignal(ownPrimaryJid, dsmPadded);
         if (ownEnc.type === 'pkmsg') {
           includeDeviceIdentity = true;
         }
+        const ownEncAttrs: Record<string, string> = { v: '2', type: ownEnc.type };
+        if (encMediaType) {
+          ownEncAttrs.mediatype = encMediaType;
+        }
         participants.push({
           tag: 'to',
           attrs: { jid: ownPrimaryJid },
-          content: [
-            { tag: 'enc', attrs: { v: '2', type: ownEnc.type }, content: ownEnc.ciphertext },
-          ],
+          content: [{ tag: 'enc', attrs: ownEncAttrs, content: ownEnc.ciphertext }],
         });
       }
     }
@@ -686,7 +860,7 @@ export class MuseManager extends EventEmitter {
         attrs: {
           id: stanzaId,
           to: botJid,
-          type: 'text',
+          type: stanzaType,
         },
         content: stanzaContent,
       });
@@ -707,7 +881,7 @@ export class MuseManager extends EventEmitter {
   }
 
   private async runSingleAsk(
-    text: string,
+    content: MuseMessageContent,
     options: MuseAskOptions,
   ): Promise<MuseIncomingMessage> {
     this.assertNotDestroyed();
@@ -756,7 +930,7 @@ export class MuseManager extends EventEmitter {
     void replyPromise.catch(() => {});
 
     try {
-      await this.sendText(text, options);
+      await this.sendMessage(content, options);
     } catch (err) {
       cancel(err instanceof Error ? err : new Error(String(err)));
       throw err;
@@ -765,8 +939,12 @@ export class MuseManager extends EventEmitter {
     return replyPromise;
   }
 
-  async ask(text: string, options: MuseAskOptions = {}): Promise<MuseIncomingMessage> {
+  async ask(
+    prompt: string | MuseMessageContent,
+    options: MuseAskOptions = {},
+  ): Promise<MuseIncomingMessage> {
     this.assertNotDestroyed();
+    const content: MuseMessageContent = typeof prompt === 'string' ? { text: prompt } : prompt;
     const queueKey = options.botJid ?? this.defaultBotJid ?? DEFAULT_ROOT_SECRET_KEY;
     const previous = this.askQueues.get(queueKey) ?? Promise.resolve();
 
@@ -791,7 +969,7 @@ export class MuseManager extends EventEmitter {
 
     try {
       await waitForTurn;
-      return await this.runSingleAsk(text, options);
+      return await this.runSingleAsk(content, options);
     } finally {
       releaseQueue();
       if (this.askQueues.get(queueKey) === nextQueue) {
@@ -805,10 +983,11 @@ export class MuseManager extends EventEmitter {
    * followed by the final reply (`status: 'final'`). Serialized per `botJid`.
    */
   async *askStream(
-    text: string,
+    prompt: string | MuseMessageContent,
     options: MuseAskOptions = {},
   ): AsyncIterable<MuseMessage> {
     this.assertNotDestroyed();
+    const content: MuseMessageContent = typeof prompt === 'string' ? { text: prompt } : prompt;
     const queueKey = options.botJid ?? this.defaultBotJid ?? DEFAULT_ROOT_SECRET_KEY;
     const previous = this.askQueues.get(queueKey) ?? Promise.resolve();
 
@@ -910,7 +1089,7 @@ export class MuseManager extends EventEmitter {
       }, timeoutMs);
 
       try {
-        await this.sendMessage({ text }, options);
+        await this.sendMessage(content, options);
       } catch (err) {
         fail(err instanceof Error ? err : new Error(String(err)));
         throw err;

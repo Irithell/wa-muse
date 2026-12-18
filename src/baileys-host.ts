@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import fs from 'node:fs';
 import type { Readable } from 'node:stream';
 import {
   ALL_WA_PATCH_NAMES,
@@ -7,6 +8,7 @@ import {
   DEF_TAG_PREFIX,
   downloadContentFromMessage,
   encodeSignedDeviceIdentity,
+  encryptedStream,
   generateMessageIDV2,
   jidNormalizedUser,
   parseAndInjectE2ESessions,
@@ -18,6 +20,8 @@ import type {
   AckWatcher,
   IncomingMsmsgStanza,
   MmsDownloadRequest,
+  MmsUploadRequest,
+  MmsUploadResult,
   MuseBinaryNode,
   MuseHost,
   MuseSignalCiphertext,
@@ -274,6 +278,31 @@ export function createBaileysMuseHost(sock: WASocket): MuseHost {
         chunks.push(Buffer.from(chunk));
       }
       return new Uint8Array(Buffer.concat(chunks));
+    },
+
+    async uploadMms(request: MmsUploadRequest): Promise<MmsUploadResult> {
+      const encrypted = await encryptedStream(Buffer.from(request.bytes), request.mediaType);
+      try {
+        const uploaded = await sock.waUploadToServer(encrypted.encFilePath, {
+          fileEncSha256B64: Buffer.from(encrypted.fileEncSha256).toString('base64'),
+          mediaType: request.mediaType,
+          timeoutMs: request.timeoutMs,
+        });
+        return {
+          mediaUrl: uploaded.mediaUrl,
+          directPath: uploaded.directPath,
+          mediaKey: new Uint8Array(encrypted.mediaKey),
+          fileSha256: new Uint8Array(encrypted.fileSha256),
+          fileEncSha256: new Uint8Array(encrypted.fileEncSha256),
+          fileLength: encrypted.fileLength,
+          mediaKeyTimestamp: Math.floor(Date.now() / 1000),
+        };
+      } finally {
+        await fs.promises.unlink(encrypted.encFilePath).catch(() => {});
+        if (encrypted.originalFilePath) {
+          await fs.promises.unlink(encrypted.originalFilePath).catch(() => {});
+        }
+      }
     },
 
     onMsmsg(handler: (stanza: IncomingMsmsgStanza) => void | Promise<void>): () => void {
