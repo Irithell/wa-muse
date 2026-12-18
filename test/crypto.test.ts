@@ -180,5 +180,13 @@ describe('crypto', () => {
     assert.ok(selected);
     assert.equal(selected.id, 'ACTIVE');
     assert.deepEqual(selected.secret, activeSecret);
+
+    const inactiveOnly = {
+      botJid,
+      updatedAtMs: 1,
+      entries: [{ id: 'OLD', secret: inactiveSecret, epoch: '1', status: 0 }],
+    };
+    assert.equal(selectActiveRootSecret(inactiveOnly)?.id, 'OLD');
+    assert.equal(selectActiveRootSecret(inactiveOnly, { strict: true }), null);
   });
 });

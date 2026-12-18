@@ -52,7 +52,8 @@ export type MuseDropReason =
   | 'no_payload'
   | 'unknown_control_event'
   | 'parse_failed'
-  | 'syncd_outside_resync_window';
+  | 'syncd_outside_resync_window'
+  | 'inactive_root_secret_fallback';
 
 export interface MuseDebugEvent {
   reason: MuseDropReason;
@@ -302,6 +303,12 @@ export class MuseManager extends EventEmitter {
       if (!active) {
         this.emitDebug('no_root_secret', meta, () => ({ entries: record.entries.length }));
         return;
+      }
+      if (active.status !== 1) {
+        this.emitDebug('inactive_root_secret_fallback', meta, () => ({
+          entryId: active.id,
+          status: active.status,
+        }));
       }
 
       const selfJids = [this.host.ownLid(), this.host.ownPn()].filter(

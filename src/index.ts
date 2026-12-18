@@ -68,6 +68,7 @@ export {
   type MsmsgDecryptParams,
   type MsmsgDecryptResult,
   type MsmsgEncryptParams,
+  type SelectRootSecretOptions,
   type WasaCiphertext,
   type WasaDecryptParams,
   type WasaEncryptParams,
