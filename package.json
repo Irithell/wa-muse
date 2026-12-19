@@ -1,11 +1,18 @@
 {
   "name": "wa-muse",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Muse / Hatch AI agent plugin for Baileys: WASA E2E messaging, msmsg streaming, agent status/identity events, and MMS media decryption.",
   "license": "MIT",
+  "homepage": "https://github.com/Irithell/wa-muse#readme",
+  "bugs": {
+    "url": "https://github.com/Irithell/wa-muse/issues"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Irithell/wa-muse.git"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "keywords": [
     "whatsapp",
