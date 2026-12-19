@@ -12,10 +12,10 @@ Baileys stays the owner of the WhatsApp socket, Noise transport, Signal sessions
 
 ## Installation
 
-Until `wa-muse` is published to npm, install it directly from GitHub alongside `baileys`:
+Until `wa-muse` is published to npm, install the prebuilt release tarball alongside `baileys` (recommended — includes compiled `dist/` and works without running build scripts):
 
 ```sh
-npm install github:Irithell/wa-muse baileys
+npm install https://github.com/Irithell/wa-muse/releases/download/v0.3.0/wa-muse-0.3.0.tgz baileys
 ```
 
 Or build it locally from a clone:
