@@ -272,4 +272,120 @@ describe('media', () => {
       await fs.promises.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('P3.1 #4: honours an abort that lands between source acquisition and listener installation', async () => {
+    for (let depth = 0; depth <= 4; depth += 1) {
+      const controller = new AbortController();
+      const host = createMediaStubHost(() => {
+        let fire: () => void = () => controller.abort(new Error(`late abort depth=${depth}`));
+        for (let i = 0; i < depth; i += 1) {
+          const next = fire;
+          fire = () => queueMicrotask(next);
+        }
+        queueMicrotask(fire);
+        return new Readable({ read() {} });
+      });
+      const outcome = await Promise.race([
+        downloadMuseMedia(host, makeDescriptor({ fileSha256: undefined }), {
+          signal: controller.signal,
+        }).then(
+          () => 'resolved',
+          (err: Error) => `rejected:${err.message}`,
+        ),
+        new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 300)),
+      ]);
+      assert.match(outcome, /^rejected:late abort/, `depth=${depth} -> ${outcome}`);
+    }
+  });
+
+  it('P3.1 #5: writes to a destination whose basename is close to NAME_MAX', async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'wa-muse-long-'));
+    try {
+      const content = Buffer.from('long-name-content');
+      const host = createMediaStubHost(() => Readable.from([content]));
+      const target = path.join(tmpDir, `${'a'.repeat(226)}.bin`);
+      const result = await downloadMuseMediaToFile(
+        host,
+        makeDescriptor({ fileSha256: undefined }),
+        target,
+      );
+      assert.equal(result.bytesWritten, content.length);
+      assert.deepEqual(await fs.promises.readFile(target), content);
+      assert.deepEqual(await fs.promises.readdir(tmpDir), [path.basename(target)]);
+    } finally {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P3.1 #6: never exposes decrypted bytes with permissive modes (temp, new file, existing 0600 file)', async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'wa-muse-mode-'));
+    const previousUmask = process.umask(0o022);
+    try {
+      const tempModes: number[] = [];
+      const host = createMediaStubHost(() => {
+        const stream = new Readable({ read() {} });
+        setTimeout(async () => {
+          for (const name of await fs.promises.readdir(tmpDir)) {
+            if (name.endsWith('.tmp')) {
+              tempModes.push((await fs.promises.stat(path.join(tmpDir, name))).mode & 0o777);
+            }
+          }
+          stream.push(Buffer.from('secret'));
+          stream.push(null);
+        }, 20);
+        stream.push(Buffer.from('x'));
+        return stream;
+      });
+
+      const fresh = path.join(tmpDir, 'fresh.bin');
+      await downloadMuseMediaToFile(host, makeDescriptor({ fileSha256: undefined }), fresh);
+      assert.equal((await fs.promises.stat(fresh)).mode & 0o777, 0o600);
+      assert.deepEqual(tempModes, [0o600]);
+
+      const existing = path.join(tmpDir, 'private.bin');
+      await fs.promises.writeFile(existing, 'old', { mode: 0o600 });
+      await downloadMuseMediaToFile(host, makeDescriptor({ fileSha256: undefined }), existing);
+      assert.equal((await fs.promises.stat(existing)).mode & 0o777, 0o600);
+
+      const shared = path.join(tmpDir, 'shared.bin');
+      await fs.promises.writeFile(shared, 'old');
+      await fs.promises.chmod(shared, 0o640);
+      await downloadMuseMediaToFile(host, makeDescriptor({ fileSha256: undefined }), shared);
+      assert.equal((await fs.promises.stat(shared)).mode & 0o777, 0o640);
+    } finally {
+      process.umask(previousUmask);
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P3.1 #7: does not publish the file when the signal aborts after the pipeline finished', async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'wa-muse-publish-'));
+    const realCreateWriteStream = fs.createWriteStream;
+    try {
+      const target = path.join(tmpDir, 'keep.bin');
+      await fs.promises.writeFile(target, 'original-content');
+      const controller = new AbortController();
+      (fs as { createWriteStream: typeof fs.createWriteStream }).createWriteStream = ((
+        ...args: Parameters<typeof fs.createWriteStream>
+      ) => {
+        const writer = realCreateWriteStream(...args);
+        writer.once('finish', () => controller.abort(new Error('cancelled before publish')));
+        return writer;
+      }) as typeof fs.createWriteStream;
+
+      const host = createMediaStubHost(() => Readable.from([Buffer.from('new-content')]));
+      await assert.rejects(
+        downloadMuseMediaToFile(host, makeDescriptor({ fileSha256: undefined }), target, {
+          signal: controller.signal,
+        }),
+        /cancelled before publish/,
+      );
+      assert.equal(await fs.promises.readFile(target, 'utf8'), 'original-content');
+      assert.deepEqual(await fs.promises.readdir(tmpDir), ['keep.bin']);
+    } finally {
+      (fs as { createWriteStream: typeof fs.createWriteStream }).createWriteStream =
+        realCreateWriteStream;
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

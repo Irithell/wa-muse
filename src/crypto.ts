@@ -82,13 +82,29 @@ export interface SelectRootSecretOptions {
   strict?: boolean;
 }
 
-/** Picks the active (`status === 1`) 32-byte WASA root secret entry, or falls back to the first valid 32-byte entry unless `strict: true`. */
+function epochOf(entry: WasaRootSecretEntry): bigint {
+  try {
+    return BigInt(entry.epoch);
+  } catch {
+    return 0n;
+  }
+}
+
+/**
+ * Picks the active (`status === 1`) 32-byte WASA root secret entry with the highest epoch, as the app does
+ * (APK `GZG.A00`). Without an active entry, falls back to the first valid 32-byte entry unless `strict: true`.
+ */
 export function selectActiveRootSecret(
   record: WasaRootSecretRecord,
   options: SelectRootSecretOptions = {},
 ): WasaRootSecretEntry | null {
   const validEntries = record.entries.filter((entry) => entry.secret.length === ROOT_SECRET_LENGTH);
-  const active = validEntries.find((entry) => entry.status === 1);
+  let active: WasaRootSecretEntry | null = null;
+  for (const entry of validEntries) {
+    if (entry.status === 1 && (!active || epochOf(entry) > epochOf(active))) {
+      active = entry;
+    }
+  }
   if (active) {
     return active;
   }

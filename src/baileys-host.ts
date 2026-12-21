@@ -326,8 +326,12 @@ export function createBaileysMuseHost(
           : request.mediaType === 'ptv'
             ? 'video'
             : request.mediaType;
+      request.signal?.throwIfAborted();
       const encrypted = await encryptedStream(Buffer.from(request.bytes), uploadMediaType);
       try {
+        // shortcut: Baileys' waUploadToServer takes no signal, so an upload already in flight runs to its
+        // timeout; upgrade once upstream accepts one. The manager still rejects the send immediately.
+        request.signal?.throwIfAborted();
         const uploaded = await sock.waUploadToServer(encrypted.encFilePath, {
           fileEncSha256B64: Buffer.from(encrypted.fileEncSha256).toString('base64'),
           mediaType: uploadMediaType,

@@ -245,7 +245,7 @@ const muse = createMuseManager(sock, {
 
 By default, `createMuseManager(sock)` uses an in-memory `MuseKeyStore` (`createMemoryMuseKeyStore()`). In production, pass a persistent `MuseKeyStore` backed by your own database so both `wasa-root-secret` and `canonical-token` survive restarts — especially important because the `server_cache` nonce used for `canonical-token` is single-use per device pairing.
 
-Keys are namespaced by your account JID (`ownLid ?? ownPn`), with transparent read fallback to legacy `'default'` keys. **Encrypt stored records at rest** (e.g. envelope encryption / KMS) because `wasa-root-secret` and `canonical-token` grant full access to decrypt Muse messages and call Meta GraphQL endpoints.
+Keys are namespaced by your account JID (`ownLid ?? ownPn`). Only `wasa-root-secret` reads fall back to legacy `'default'` keys; `canonical-token` is read and written strictly under the account key (`'default'` only when the host knows no own JID, never as a read fallback), so a token cached by another account is never reused. **Encrypt stored records at rest** (e.g. envelope encryption / KMS) because `wasa-root-secret` and `canonical-token` grant full access to decrypt Muse messages and call Meta GraphQL endpoints.
 
 ## Limitations & Security
 

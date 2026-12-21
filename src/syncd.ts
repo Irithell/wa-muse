@@ -86,7 +86,12 @@ function parseProtoFields(buf: Uint8Array): ProtoField[] {
 }
 
 function parseWasaEntry(bytes: Uint8Array): WasaRootSecretEntry | null {
-  const fields = parseProtoFields(bytes);
+  let fields: ProtoField[];
+  try {
+    fields = parseProtoFields(bytes);
+  } catch {
+    return null;
+  }
   let id = '';
   let secret: Uint8Array | null = null;
   let epoch = '0';
@@ -172,15 +177,18 @@ export function parseWasaRootSecretFromSyncActionData(
     return null;
   }
 
+  // The app (APK GZG.A05 / GX6.A00) applies a mutation as a full replacement of the bot's entries and
+  // throws on any malformed entry, so one bad entry rejects the whole mutation instead of a partial set.
   const entries: WasaRootSecretEntry[] = [];
   for (const field of actionFields) {
     if (field.fieldNumber !== WASA_ACTION_ENTRIES_FIELD || !field.bytes) {
       continue;
     }
     const entry = parseWasaEntry(field.bytes);
-    if (entry) {
-      entries.push(entry);
+    if (!entry) {
+      return null;
     }
+    entries.push(entry);
   }
 
   if (entries.length === 0) {

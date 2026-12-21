@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-21
+
+### Changed
+
+- Outbound sends and Hatch RPCs use the `ACTIVE` root-secret entry with the highest `epoch`, as the WhatsApp client does. A record with only `INACTIVE` entries now rejects the send instead of falling back to an inactive key.
+- A SyncD `wasa_root_secret` mutation with any malformed, id-less or non-32-byte entry is rejected as a whole (`parseWasaRootSecretFromSyncActionData` returns `null`). Valid sibling entries are no longer kept, matching the client's full-replacement semantics.
+- `downloadMuseMediaToFile()` creates new files with mode `0600` (previously umask-derived, typically `0644`). Replacing an existing file keeps that file's mode.
+
+### Added
+
+- Optional `signal` on `MmsUploadRequest`. `MuseManager.destroy()` aborts it, and the Baileys host checks it before encrypting and before uploading.
+
+### Fixed
+
+- SyncD root secrets are committed one at a time in delivery order, and the cache is kept per bot, so a slower store write for an older record, or a stale store read, can no longer replace a newer record.
+- `fetchIdentity()` sends `channel.bootstrap` to the same bot whose `identity.updated` it waits for.
+- `destroy()` rejects a send that is still uploading media, and the stanza is never sent.
+- `downloadMuseMediaStream()` no longer hangs when the signal aborts right after the source is acquired.
+- `downloadMuseMediaToFile()` uses a short `.muse-<id>.tmp` temp name (destinations near `NAME_MAX` work), creates the temp file with `0600`, and does not publish the file if the signal aborts after the write finished.
+- README: only `wasa-root-secret` reads fall back to legacy `'default'` keys; `canonical-token` does not.
+
 ## [0.3.1] - 2026-12-18
 
 ### Added
