@@ -44,15 +44,7 @@ function createMediaStubHost(
       onDownloadCall?.();
       return streamFactory();
     },
-    uploadMms: async () => ({
-      mediaUrl: 'https://mmg.whatsapp.net/o1/v/t24/stub',
-      directPath: '/o1/v/t24/stub',
-      mediaKey: new Uint8Array(32).fill(1),
-      fileSha256: new Uint8Array(32).fill(2),
-      fileEncSha256: new Uint8Array(32).fill(3),
-      fileLength: 10,
-      mediaKeyTimestamp: 1700000000,
-    }),
+    uploadEncryptedMms: async () => ({ mediaUrl: 'https://mmg.whatsapp.net/mock', directPath: '/mock' }),
     onMsmsg: () => () => {},
     onSyncDRootSecret: () => () => {},
     onReceipt: () => () => {},

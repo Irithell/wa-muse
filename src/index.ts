@@ -13,7 +13,7 @@ export type {
   AckWatcher,
   IncomingMsmsgStanza,
   MmsDownloadRequest,
-  MmsUploadRequest,
+  MmsUploadOptions,
   MmsUploadResult,
   MuseBinaryNode,
   MuseHost,
@@ -73,6 +73,7 @@ export {
   type MuseManagerEvents,
   type MuseManagerOptions,
   type MuseMessage,
+  type MuseMediaInput,
   type MuseMessageContent,
   type MuseMessageKey,
   type MuseRootSecretOptions,
@@ -80,6 +81,7 @@ export {
   type MuseRpcResult,
   type MuseSelectPaymentParams,
   type MuseSendTextOptions,
+  type MuseRelayOptions,
   type MuseSentMessage,
 } from './manager.js';
 

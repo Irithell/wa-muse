@@ -37,8 +37,9 @@ export interface MmsDownloadRequest {
   signal?: AbortSignal;
 }
 
-export interface MmsUploadRequest {
-  bytes: Uint8Array;
+export interface MmsUploadOptions {
+  /** Base64 SHA-256 of the encrypted file. */
+  fileEncSha256B64: string;
   mediaType: MediaType;
   timeoutMs?: number;
   /** Aborted when the send is cancelled (e.g. `MuseManager.destroy()`); hosts should stop the upload. */
@@ -79,7 +80,11 @@ export interface MuseHost {
   resyncAppState(force?: boolean): Promise<void>;
   downloadMms(request: MmsDownloadRequest): Promise<Uint8Array>;
   downloadMmsStream(request: MmsDownloadRequest): Promise<Readable>;
-  uploadMms(request: MmsUploadRequest): Promise<MmsUploadResult>;
+  /** Uploads a file Baileys already encrypted. The caller deletes the file once this settles. */
+  uploadEncryptedMms(
+    encFilePath: string,
+    options: MmsUploadOptions,
+  ): Promise<Pick<MmsUploadResult, 'mediaUrl' | 'directPath'>>;
 
   onMsmsg(handler: (stanza: IncomingMsmsgStanza) => void | Promise<void>): () => void;
   onSyncDRootSecret(

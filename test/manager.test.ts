@@ -6,7 +6,7 @@ import { proto, unpadRandomMax16 } from 'baileys';
 import { decryptWasaMessage, encryptMsmsgPayload } from '../src/crypto.js';
 import type {
   IncomingMsmsgStanza,
-  MmsUploadRequest,
+  MmsUploadOptions,
   MuseBinaryNode,
   MuseHost,
   StanzaAckEvent,
@@ -28,7 +28,7 @@ function createFakeHost() {
 
   const sentNodes: MuseBinaryNode[] = [];
   const encryptedCalls: Array<{ jid: string; plaintext: Uint8Array }> = [];
-  const uploadCalls: MmsUploadRequest[] = [];
+  const uploadCalls: MmsUploadOptions[] = [];
   let resyncCalls = 0;
 
   const host: MuseHost = {
@@ -59,16 +59,11 @@ function createFakeHost() {
     },
     downloadMms: async () => new Uint8Array([1, 2, 3]),
     downloadMmsStream: async () => Readable.from([Buffer.from([1, 2, 3])]),
-    uploadMms: async (request) => {
-      uploadCalls.push(request);
+    uploadEncryptedMms: async (_encFilePath, options) => {
+      uploadCalls.push(options);
       return {
-        mediaUrl: `https://mmg.whatsapp.net/o1/v/t24/${request.mediaType}`,
-        directPath: `/o1/v/t24/${request.mediaType}`,
-        mediaKey: new Uint8Array(32).fill(0x31),
-        fileSha256: new Uint8Array(32).fill(0x32),
-        fileEncSha256: new Uint8Array(32).fill(0x33),
-        fileLength: request.bytes.length,
-        mediaKeyTimestamp: 1700000000,
+        mediaUrl: `https://mmg.whatsapp.net/o1/v/t24/${options.mediaType}`,
+        directPath: `/o1/v/t24/${options.mediaType}`,
       };
     },
     onMsmsg: (handler) => {
@@ -163,12 +158,12 @@ describe('manager', () => {
       encPayload: botOuter.secretEncryptedMessage.encPayload!,
     });
     const innerMsg = proto.Message.decode(innerBytes);
-    assert.equal(innerMsg.conversation, 'hello muse');
+    assert.equal(innerMsg.extendedTextMessage?.text, 'hello muse');
     assert.ok(innerMsg.messageContextInfo?.botMetadata?.capabilityMetadata?.capabilities?.length);
 
     const selfOuter = proto.Message.decode(unpadRandomMax16(selfCall.plaintext));
     assert.equal(selfOuter.deviceSentMessage?.destinationJid, botJid);
-    assert.equal(selfOuter.deviceSentMessage?.message?.conversation, 'hello muse');
+    assert.equal(selfOuter.deviceSentMessage?.message?.extendedTextMessage?.text, 'hello muse');
 
     muse.destroy();
     assert.equal(fake.hasListeners(), false);
@@ -888,7 +883,7 @@ describe('manager', () => {
 
     assert.deepEqual(
       fake.uploadCalls.map((u) => u.mediaType),
-      ['image', 'document', 'ptt', 'video', 'sticker', 'ptv'],
+      ['image', 'document', 'audio', 'video', 'sticker', 'video'],
     );
     assert.equal(fake.sentNodes.length, 6);
     for (const node of fake.sentNodes) {
@@ -1204,18 +1199,13 @@ describe('manager', () => {
     const fake = createFakeHost();
     let releaseUpload!: () => void;
     let uploadSignal: AbortSignal | undefined;
-    fake.host.uploadMms = (request) => {
-      uploadSignal = request.signal;
+    fake.host.uploadEncryptedMms = (_encFilePath, options) => {
+      uploadSignal = options.signal;
       return new Promise((resolve) => {
         releaseUpload = () =>
           resolve({
             mediaUrl: 'https://mmg.whatsapp.net/o1/v/t24/image',
             directPath: '/o1/v/t24/image',
-            mediaKey: new Uint8Array(32).fill(0x31),
-            fileSha256: new Uint8Array(32).fill(0x32),
-            fileEncSha256: new Uint8Array(32).fill(0x33),
-            fileLength: 3,
-            mediaKeyTimestamp: 1700000000,
           });
       });
     };
