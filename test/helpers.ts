@@ -77,7 +77,7 @@ export async function setup(uploadResult: { directPath?: string } = {}, ackTime?
     const participants = (node.content as MuseBinaryNode[])[0]!.content as MuseBinaryNode[];
     return {
       inner,
-      own: plaintexts.filter((p) => p.jid === selfLid).at(-1)!.message.deviceSentMessage!.message!,
+      own: plaintexts.filter((p) => p.jid === selfLid).at(-1)?.message.deviceSentMessage?.message as proto.IMessage,
       type: node.attrs.type,
       mediatypes: participants.map((to) => (to.content as MuseBinaryNode[])[0]!.attrs.mediatype),
     };
@@ -101,8 +101,8 @@ export async function setup(uploadResult: { directPath?: string } = {}, ackTime?
       ...stanza,
     });
   };
-  const nextSend = async (): Promise<void> => {
-    while (sentNodes.length === 0) await new Promise((resolve) => setImmediate(resolve));
+  const nextSend = async (count = 1): Promise<void> => {
+    while (sentNodes.length < count) await new Promise((resolve) => setImmediate(resolve));
   };
   return { receive, nextSend, muse, sentNodes, uploads, lastSent };
 }

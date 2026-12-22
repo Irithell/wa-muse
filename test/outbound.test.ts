@@ -226,7 +226,7 @@ describe('P3.3 unified builder', () => {
     muse.destroy();
   });
 
-  it('quotes a message we sent and refuses to quote one we did not send', async () => {
+  it('quotes a message we sent and refuses to quote one from another chat', async () => {
     const { muse, lastSent } = await setup();
     const first = await muse.sendText('código QV72');
     await muse.sendMessage({ text: 'qual código?' }, { quoted: first });
@@ -238,7 +238,7 @@ describe('P3.3 unified builder', () => {
       assert.equal(context?.quotedMessage?.extendedTextMessage?.text, 'código QV72');
     }
     await assert.rejects(
-      muse.sendMessage({ text: 'x' }, { quoted: { ...first, key: { ...first.key, fromMe: false } } }),
+      muse.sendMessage({ text: 'x' }, { quoted: { ...first, key: { ...first.key, remoteJid: '1@s.whatsapp.net' } } }),
       /quoted/,
     );
     muse.destroy();

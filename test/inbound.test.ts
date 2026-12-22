@@ -5,6 +5,9 @@ import type { MuseMessage } from '../src/manager.js';
 import { museMediaToMessage, type MuseMediaDescriptor } from '../src/wire.js';
 import { botJid, setup } from './helpers.js';
 
+const A = '11111111-1111-4111-8111-111111111111';
+const B = '22222222-2222-4222-8222-222222222222';
+
 const SENT_AT = 1_800_000_000;
 
 const rich = (text: string, responseId = 'r1'): proto.IMessage => ({
@@ -175,5 +178,136 @@ describe('P3.4 faithful inbound', () => {
     );
     assert.equal(museMediaToMessage({ ...base, mediaType: 'ptt' } as MuseMediaDescriptor).audioMessage?.ptt, true);
     assert.throws(() => museMediaToMessage({ ...base, mediaType: 'history' } as unknown as MuseMediaDescriptor), /history/);
+  });
+});
+
+/** A rich reply carrying the turn id, as Muse sends it. */
+const turnReply = (text: string, messageId: string, eventName = 'message.assistant'): proto.IMessage => ({
+  richResponseMessage: {
+    unifiedResponse: {
+      data: Buffer.from(
+        JSON.stringify({
+          response_id: 'r',
+          sections: [{ view_model: { primitive: { text } } }],
+          passthrough_payload: {
+            jarvis_envelope: { stream_event_row: { message_id: messageId, event_name: eventName } },
+          },
+        }),
+      ),
+    },
+  },
+});
+
+const control = (obj: unknown, requestId?: string): proto.IMessage => ({
+  protocolMessage: {
+    type: 35,
+    aiMetadataOperation: { hatchMetadataSync: { data: Buffer.from(JSON.stringify(obj)), requestId } },
+  },
+});
+
+const working = (turn: string): proto.IMessage =>
+  control({
+    type: 'event',
+    payload: { event: 'agent.status', payload: { message_id: turn, activity_code: 'working' } },
+  });
+
+describe('P3.5 turns and quotes', () => {
+  it('the fixtures parse as Muse status and replies', async () => {
+    const { muse, receive } = await setup();
+    const ids: unknown[] = [];
+    muse.on('status', (event: { messageId?: string }) => ids.push(event.messageId));
+    muse.on('message', (msg: { messageId?: string }) => ids.push(msg.messageId));
+    await receive(working(A), { stanzaId: 'W' });
+    await receive(turnReply('x', `assistant-msg-${A}`), { stanzaId: 'R' });
+    assert.deepEqual(ids, [A, `assistant-msg-${A}`]);
+    muse.destroy();
+  });
+
+  it('a late reply of a timed-out ask() does not resolve the next one', async () => {
+    const { muse, receive, nextSend } = await setup({}, SENT_AT);
+    const first = muse.ask('A', { timeoutMs: 60 });
+    await nextSend(1);
+    await receive(working(A), { stanzaId: 'A0', timestamp: SENT_AT });
+    await assert.rejects(first, { name: 'TimeoutError' });
+    const second = muse.ask('B', { timeoutMs: 1_000 });
+    await nextSend(2);
+    await receive(turnReply('resposta A', `assistant-msg-${A}`), { stanzaId: 'A1', timestamp: SENT_AT + 1 });
+    await receive(working(B), { stanzaId: 'B0', timestamp: SENT_AT + 1 });
+    await receive(turnReply('resposta B', `assistant-msg-${B}`), { stanzaId: 'B1', timestamp: SENT_AT + 2 });
+    assert.equal((await second).text, 'resposta B');
+    muse.destroy();
+  });
+
+  it('a turn that started before the send is old even if its first sign arrives after it', async () => {
+    const { muse, receive, nextSend } = await setup({}, SENT_AT);
+    const asking = muse.ask('B', { timeoutMs: 1_000 });
+    await nextSend(1);
+    await receive(working(A), { stanzaId: 'A0', timestamp: SENT_AT - 5, offline: true });
+    await receive(turnReply('resposta A', `assistant-msg-${A}`), { stanzaId: 'A1', timestamp: SENT_AT + 1 });
+    await receive(turnReply('resposta B', `assistant-msg-${B}`), { stanzaId: 'B1', timestamp: SENT_AT + 2 });
+    assert.equal((await asking).text, 'resposta B');
+    muse.destroy();
+  });
+
+  it('askStream() skips late chunks of an earlier turn', async () => {
+    const { muse, receive, nextSend } = await setup({}, SENT_AT);
+    await receive(turnReply('a', `assistant-msg-${A}`), { stanzaId: 'A1', editMode: 'first', timestamp: SENT_AT - 1 });
+    const texts: string[] = [];
+    const reading = (async () => {
+      for await (const msg of muse.askStream('B', { timeoutMs: 1_000 })) texts.push(msg.text);
+    })();
+    await nextSend(1);
+    const late = { editTargetId: 'A1', timestamp: SENT_AT + 1 };
+    await receive(turnReply('ab', `assistant-msg-${A}`), { ...late, stanzaId: 'A2', editMode: 'inner' });
+    await receive(turnReply('abc', `assistant-msg-${A}`), { ...late, stanzaId: 'A3', editMode: 'last' });
+    await receive(turnReply('nova', `assistant-msg-${B}`), { stanzaId: 'B1', timestamp: SENT_AT + 2 });
+    await reading;
+    assert.deepEqual(texts, ['nova']);
+    muse.destroy();
+  });
+
+  it('one prompt can use two turn ids: a product card, then the text', async () => {
+    const { muse, receive, nextSend } = await setup({}, SENT_AT);
+    const asking = muse.ask('compras', { timeoutMs: 1_000 });
+    await nextSend(1);
+    await receive(working(B), { stanzaId: 'S', timestamp: SENT_AT });
+    await receive(turnReply('cartão', A, 'delta.presentation'), { stanzaId: 'C', timestamp: SENT_AT + 1 });
+    await receive(turnReply('texto', `assistant-msg-${B}`), { stanzaId: 'T', timestamp: SENT_AT + 2 });
+    assert.equal((await asking).text, 'texto');
+    muse.destroy();
+  });
+
+  it('quotes rich, plain text and media replies of Muse', async () => {
+    const { muse, receive, lastSent } = await setup();
+    const replies: MuseMessage[] = [];
+    muse.ev.on('messages.upsert', ({ messages }) => replies.push(...messages));
+    await receive(rich('rica'), { stanzaId: 'Q1' });
+    await receive({ conversation: 'pura' }, { stanzaId: 'Q2' });
+    await receive({ imageMessage: { caption: 'foto' } }, { stanzaId: 'Q3' });
+    const kinds = ['richResponseMessage', 'conversation', 'imageMessage'] as const;
+    for (const [i, kind] of kinds.entries()) {
+      await muse.sendMessage({ text: 'e isso?' }, { quoted: replies[i]! });
+      const context = lastSent().inner.extendedTextMessage?.contextInfo;
+      assert.deepEqual([context?.stanzaId, context?.participant], [`Q${i + 1}`, botJid]);
+      assert.ok(context?.quotedMessage?.[kind], kind);
+    }
+    muse.destroy();
+  });
+
+  it('fetchIdentity() ignores an identity queued before the request', async () => {
+    const { muse, receive, nextSend, lastSent } = await setup({}, SENT_AT);
+    const fetching = muse.fetchIdentity({ timeoutMs: 1_000 });
+    const identity = (name: string): proto.IMessage =>
+      control({ type: 'event', payload: { event: 'identity.updated', payload: { name } } });
+    await nextSend(1);
+    await receive(identity('Velha'), { stanzaId: 'I1', timestamp: SENT_AT - 60, offline: true });
+    await receive(identity('Nova'), { stanzaId: 'I2', timestamp: SENT_AT });
+    const { requestId } = lastSent().inner.protocolMessage!.aiMetadataOperation!.hatchMetadataSync!;
+    await receive(
+      control({ type: 'res', payload: { method: 'channel.bootstrap', status: 'ok', body: {} } }, requestId!),
+      { stanzaId: 'I3', timestamp: SENT_AT },
+    );
+    assert.equal((await fetching).name, 'Nova');
+    muse.destroy();
   });
 });
