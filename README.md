@@ -111,8 +111,9 @@ const docReply = await muse.ask({
   caption: 'Summarize this file.',
 })
 
-// Reply to a message you sent
+// Reply to a message you sent, or to one Muse sent
 await muse.sendMessage({ text: 'Explain this one again' }, { quoted: sent })
+await muse.ask('Make this shorter', { quoted: imgReply })
 
 // Album: send the parent, then each item (`sendMessage()` only, since Muse may answer in several turns)
 const album = await muse.sendMessage({ album: { expectedImageCount: 2 } })
@@ -129,7 +130,8 @@ await muse.sendMessage({ image: { url: './b.jpg' }, albumParentKey: album.key, c
 - `ask()` sends `prompt` (text string or `MuseMessageContent`) and resolves with the final `MuseIncomingMessage` (`edit="last"` or `edit="full"`). When Muse emits an intermediate `eventName === 'delta.presentation'` card (such as shopping product cards) before the assistant's textual summary, `ask()` defers past `delta.presentation` and resolves on the subsequent `message.assistant` reply while `message` and `messages.upsert` still emit both.
 - `askStream()` returns an `AsyncIterable<MuseMessage>` yielding each cumulative streaming update (`status: 'streaming'`, including any intermediate `delta.presentation` cards and their media) followed by the final reply (`status: 'final'`).
 - Rich responses expose structured `resources` (including parsed JSON `metadata` such as `domain` and `favicon_url`), `inlineWidgets`, `eventName`, and `eventPayload` alongside `text`, `sections`, and `media`.
-- Replies older than the prompt, such as ones queued while the device was offline, never answer `ask()` / `askStream()`.
+- Replies older than the prompt, such as ones queued while the device was offline, never answer `ask()` / `askStream()`. Neither do late replies of an earlier prompt that Muse had already started on.
+- Muse replies do not name the prompt they answer. If an `ask()` times out before Muse shows any sign of it, or someone writes to Muse from the phone at the same time, that reply can still resolve the next `ask()`.
 - Concurrent `ask()` / `askStream()` calls targeting the same `botJid` are serialized automatically so replies never cross wires.
 
 ```ts

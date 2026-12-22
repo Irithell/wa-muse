@@ -168,8 +168,8 @@ export async function buildOutboundMessage(
   signal: AbortSignal,
 ): Promise<proto.IMessage> {
   const { quoted } = options;
-  if (quoted && !quoted.key.fromMe) {
-    throw new Error('Only messages sent by this account can be quoted');
+  if (quoted && quoted.key.remoteJid !== target.botJid) {
+    throw new Error('Only messages of the same Muse chat can be quoted');
   }
   const { baileysContent, isPtv } = toBaileysContent(content, options.maxMediaBytes, signal);
   const message = await generateWAMessageContent(baileysContent, {

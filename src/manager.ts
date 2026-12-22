@@ -201,7 +201,7 @@ export interface MuseSendTextOptions {
   maxMediaBytes?: number;
   capabilities?: proto.BotCapabilityMetadata.BotCapabilityType[];
   syncOwnDevice?: boolean;
-  /** Message sent by this account to reply to, as returned by `sendMessage()`. */
+  /** Message of this chat to reply to: a `sendMessage()` result or a message received from Muse. */
   quoted?: Pick<MuseSentMessage, 'key' | 'message'>;
 }
 
@@ -234,6 +234,8 @@ export interface MuseRpcResult {
   errorCode?: string;
   errorMessage?: string;
   requestId: string;
+  /** Server time the request was sent at, in seconds. */
+  sentAt?: number;
 }
 
 export interface MuseDecideApprovalParams {
@@ -309,33 +311,67 @@ function toMuseMessage(incoming: MuseIncomingMessage): MuseMessage {
   };
 }
 
-type ReplyListener = (msg: MuseIncomingMessage, serverTimestamp?: number) => void;
+/** When a stanza was sent and which turn it belongs to, as far as the host and Muse tell. */
+interface Arrival {
+  /** Server time, in seconds. */
+  timestamp?: number;
+  offline?: boolean;
+  turnId?: string;
+}
+
+type ReplyListener = (msg: MuseIncomingMessage, arrival: Arrival) => void;
+
+/** First server time each turn was seen at, oldest first. */
+type TurnStarts = Map<string, number | undefined>;
+
+const MAX_TRACKED_TURNS = 500;
+
+/** Server time of an ack, in seconds. */
+function serverTime(ack: Record<string, string>): number | undefined {
+  return Number(ack.t) || undefined;
+}
+
+/** Status events carry the bare turn id; replies prefix it with `assistant-msg-`. */
+function toTurnId(messageId: string | undefined): string | undefined {
+  return messageId?.replace(/^assistant-msg-/, '') || undefined;
+}
 
 /**
- * Holds replies until the server ack says when the prompt was sent, then passes on only the ones that are not
- * older. Replies queued while the device was offline would otherwise answer the wrong prompt.
+ * Holds arrivals until the server says when our request was sent, then passes on only the ones that are not older.
+ * An arrival is older if its turn was already known when the gate was created, or started before the request.
+ * It does not tie the request to one turn, because Muse may answer a single prompt in several.
  */
-function createReplyGate(deliver: (msg: MuseIncomingMessage) => void): {
-  onReply: ReplyListener;
-  open: (ack: Record<string, string>) => void;
+function createReplyGate<T>(
+  turnStarts: TurnStarts,
+  deliver: (item: T) => void,
+): {
+  onReply: (item: T, arrival: Arrival) => void;
+  /** `sentAt` is the server time of the request, in seconds. */
+  open: (sentAt: number | undefined) => void;
 } {
-  let held: Array<Parameters<ReplyListener>> | null = [];
-  let sentAt = NaN;
-  const onReply: ReplyListener = (msg, serverTimestamp) => {
-    if (held) {
-      held.push([msg, serverTimestamp]);
-      return;
+  const earlierTurns = new Set(turnStarts.keys());
+  let held: Array<[T, Arrival]> | null = [];
+  let requestTime: number | undefined;
+  const isStale = ({ timestamp, offline, turnId }: Arrival): boolean => {
+    if (turnId && earlierTurns.has(turnId)) {
+      return true;
     }
-    const isStale =
-      serverTimestamp === undefined || Number.isNaN(sentAt) ? msg.offline : serverTimestamp < sentAt;
-    if (!isStale) {
-      deliver(msg);
+    const startedAt = (turnId && turnStarts.get(turnId)) || timestamp;
+    return startedAt === undefined || requestTime === undefined
+      ? Boolean(offline)
+      : startedAt < requestTime;
+  };
+  const onReply = (item: T, arrival: Arrival): void => {
+    if (held) {
+      held.push([item, arrival]);
+    } else if (!isStale(arrival)) {
+      deliver(item);
     }
   };
   return {
     onReply,
-    open: (ack) => {
-      sentAt = Number(ack.t ?? NaN);
+    open: (sentAt) => {
+      requestTime = sentAt;
       const pending = held ?? [];
       held = null;
       for (const args of pending) {
@@ -398,7 +434,10 @@ export class MuseManager extends EventEmitter {
   private readonly rootWaiters = new Set<(err: Error) => void>();
   private readonly messageWaiters = new Set<ReplyListener>();
   private readonly streamWaiters = new Set<ReplyListener>();
-  private readonly identityWaiters = new Set<(evt: MuseIdentityEvent, botJid: string) => void>();
+  private readonly identityWaiters = new Set<
+    (evt: MuseIdentityEvent, botJid: string, arrival: Arrival) => void
+  >();
+  private readonly turnStarts: TurnStarts = new Map();
   private readonly rpcWaiters = new Map<string, (res: MuseRpcResult) => void>();
   private readonly askQueues = new Map<string, Promise<void>>();
   private readonly typedEv = new TypedMuseEv();
@@ -605,6 +644,17 @@ export class MuseManager extends EventEmitter {
     });
   }
 
+  private trackTurn(messageId: string | undefined, timestamp: number | undefined): string | undefined {
+    const turnId = toTurnId(messageId);
+    if (turnId && !this.turnStarts.has(turnId)) {
+      this.turnStarts.set(turnId, timestamp);
+      if (this.turnStarts.size > MAX_TRACKED_TURNS) {
+        this.turnStarts.delete(this.turnStarts.keys().next().value!);
+      }
+    }
+    return turnId;
+  }
+
   private async handleIncomingMsmsg(stanza: IncomingMsmsgStanza): Promise<void> {
     try {
       const meta = { stanzaId: stanza.stanzaId, from: stanza.from };
@@ -669,11 +719,12 @@ export class MuseManager extends EventEmitter {
       const controlEvent = parseControlEventMessage(decoded);
       if (controlEvent) {
         if (controlEvent.kind === 'agent.status') {
+          this.trackTurn(controlEvent.messageId, stanza.timestamp);
           this.typedEv.emitTyped('agent.status', controlEvent);
           this.emit('status', controlEvent);
         } else if (controlEvent.kind === 'identity.updated') {
           for (const waiter of [...this.identityWaiters]) {
-            waiter(controlEvent, stanza.from);
+            waiter(controlEvent, stanza.from, stanza);
           }
           this.typedEv.emitTyped('agent.identity', controlEvent);
           this.emit('identity', controlEvent);
@@ -798,10 +849,15 @@ export class MuseManager extends EventEmitter {
         isFinal,
       };
       const museMessage = toMuseMessage(incoming);
+      const arrival: Arrival = {
+        timestamp: stanza.timestamp,
+        offline: stanza.offline,
+        turnId: this.trackTurn(incoming.messageId, stanza.timestamp),
+      };
 
       if (isFinal) {
         for (const waiter of [...this.messageWaiters]) {
-          waiter(incoming, stanza.timestamp);
+          waiter(incoming, arrival);
         }
         this.typedEv.emitTyped('messages.upsert', {
           messages: [museMessage],
@@ -810,7 +866,7 @@ export class MuseManager extends EventEmitter {
         this.emit('message', incoming);
       } else {
         for (const waiter of [...this.streamWaiters]) {
-          waiter(incoming, stanza.timestamp);
+          waiter(incoming, arrival);
         }
         this.typedEv.emitTyped('messages.update', [museMessage]);
         this.emit('stream', incoming);
@@ -1172,7 +1228,7 @@ export class MuseManager extends EventEmitter {
     const expectedBotJid = options.botJid ?? this.defaultBotJid;
 
     let cancel!: (err: Error) => void;
-    let gate!: ReturnType<typeof createReplyGate>;
+    let gate!: ReturnType<typeof createReplyGate<MuseIncomingMessage>>;
     const replyPromise = new Promise<MuseIncomingMessage>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -1191,7 +1247,7 @@ export class MuseManager extends EventEmitter {
       };
       cancel = fail;
 
-      gate = createReplyGate((msg) => {
+      gate = createReplyGate(this.turnStarts, (msg) => {
         if (expectedBotJid && msg.botJid !== expectedBotJid) {
           return;
         }
@@ -1217,7 +1273,7 @@ export class MuseManager extends EventEmitter {
     void replyPromise.catch(() => {});
 
     try {
-      gate.open((await this.sendMessage(content, options)).ack);
+      gate.open(serverTime((await this.sendMessage(content, options)).ack));
     } catch (err) {
       cancel(err instanceof Error ? err : new Error(String(err)));
       throw err;
@@ -1365,7 +1421,7 @@ export class MuseManager extends EventEmitter {
         wake();
       };
 
-      const gate = createReplyGate((incoming) => {
+      const gate = createReplyGate<MuseIncomingMessage>(this.turnStarts, (incoming) => {
         if (expectedBotJid && incoming.botJid !== expectedBotJid) {
           return;
         }
@@ -1411,7 +1467,7 @@ export class MuseManager extends EventEmitter {
       try {
         const { ack } = await this.sendMessage(content, effectiveOptions);
         sendSettled = true;
-        gate.open(ack);
+        gate.open(serverTime(ack));
         if (done || streamError) {
           releaseTurnOnce();
         }
@@ -1598,6 +1654,7 @@ export class MuseManager extends EventEmitter {
     }
 
     const ackWatcher = this.host.watchAck(stanzaId, options.ackTimeoutMs ?? 15_000);
+    let sentAt: number | undefined;
     try {
       await this.host.sendNode({
         tag: 'message',
@@ -1612,13 +1669,14 @@ export class MuseManager extends EventEmitter {
       if (ack.error) {
         throw new Error(`Muse RPC stanza ${stanzaId} rejected by server (error=${ack.error})`);
       }
+      sentAt = serverTime(ack);
     } catch (err) {
       ackWatcher.cancel();
       cancelRpc(err instanceof Error ? err : new Error(String(err)));
       throw err;
     }
 
-    return responsePromise;
+    return { ...(await responsePromise), sentAt };
   }
 
   /** Requests the agent to stream bootstrap sections (`agent.status`, `identity.updated`, `hitl.snapshot`). */
@@ -1650,6 +1708,7 @@ export class MuseManager extends EventEmitter {
     ).botJid;
 
     let cancelIdentity!: (err: Error) => void;
+    let gate!: ReturnType<typeof createReplyGate<MuseIdentityEvent>>;
     const identityPromise = new Promise<MuseIdentityEvent>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -1668,12 +1727,14 @@ export class MuseManager extends EventEmitter {
       };
       cancelIdentity = fail;
 
-      const onIdentity = (evt: MuseIdentityEvent, fromBotJid: string): void => {
-        if (fromBotJid !== expectedBotJid) {
-          return;
-        }
+      gate = createReplyGate(this.turnStarts, (evt) => {
         cleanup();
         resolve(evt);
+      });
+      const onIdentity = (evt: MuseIdentityEvent, fromBotJid: string, arrival: Arrival): void => {
+        if (fromBotJid === expectedBotJid) {
+          gate.onReply(evt, { timestamp: arrival.timestamp, offline: arrival.offline });
+        }
       };
 
       this.pendingWaiters.add(fail);
@@ -1691,7 +1752,12 @@ export class MuseManager extends EventEmitter {
     void identityPromise.catch(() => {});
 
     try {
-      await this.bootstrap(['identity.updated'], { ...options, botJid: expectedBotJid });
+      const { sentAt } = await this.requestMetadata(
+        'channel.bootstrap',
+        { sections: ['identity.updated'] },
+        { ...options, botJid: expectedBotJid },
+      );
+      gate.open(sentAt);
     } catch (err) {
       cancelIdentity(err instanceof Error ? err : new Error(String(err)));
       throw err;
