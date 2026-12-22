@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { MmsUploadResult, MuseHost } from './host.js';
@@ -113,6 +114,27 @@ function safelyDisposeStream(stream: Readable): void {
   }
 }
 
+/** Resolves with the acquired stream, or rejects as soon as `signal` aborts (disposing a late stream). */
+function raceAbort(acquirePromise: Promise<Readable>, signal: AbortSignal): Promise<Readable> {
+  return new Promise<Readable>((resolve, reject) => {
+    const onAbort = (): void => reject(toAbortError(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+    acquirePromise.then(
+      (stream) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) {
+          safelyDisposeStream(stream);
+        }
+        resolve(stream);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 /** Streams decrypted MMS media with optional byte-limit enforcement and AbortSignal cancellation. */
 export async function downloadMuseMediaStream(
   host: MuseHost,
@@ -129,44 +151,12 @@ export async function downloadMuseMediaStream(
     signal: options.signal,
   });
 
-  let source: Readable;
-  if (options.signal) {
-    const signal = options.signal;
-    source = await new Promise<Readable>((resolve, reject) => {
-      let settled = false;
-      const onPreAbort = (): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        reject(toAbortError(signal));
-      };
-      signal.addEventListener('abort', onPreAbort, { once: true });
-      acquirePromise.then(
-        (stream) => {
-          signal.removeEventListener('abort', onPreAbort);
-          if (settled || signal.aborted) {
-            safelyDisposeStream(stream);
-            if (!settled) {
-              settled = true;
-              reject(toAbortError(signal));
-            }
-            return;
-          }
-          settled = true;
-          resolve(stream);
-        },
-        (err) => {
-          signal.removeEventListener('abort', onPreAbort);
-          if (!settled) {
-            settled = true;
-            reject(err);
-          }
-        },
-      );
-    });
-  } else {
-    source = await acquirePromise;
+  const source = options.signal ? await raceAbort(acquirePromise, options.signal) : await acquirePromise;
+  // The abort listener below must be installed in the same synchronous tick as this check: an abort that
+  // fires while the `await` above resumes would otherwise land with no listener and the stream would hang.
+  if (options.signal?.aborted) {
+    safelyDisposeStream(source);
+    throw toAbortError(options.signal);
   }
 
   let receivedBytes = 0;
@@ -277,11 +267,13 @@ export async function downloadMuseMediaToFile(
     },
   });
 
-  const tempPath = `${filePath}.muse-tmp-${crypto.randomUUID()}`;
-  const writer = fs.createWriteStream(tempPath, { flags: 'wx' });
+  // Short sibling name so a destination close to NAME_MAX still fits; 0600 so decrypted bytes are never
+  // readable by other users while being written.
+  const tempPath = path.join(path.dirname(filePath), `.muse-${crypto.randomUUID().slice(0, 8)}.tmp`);
+  const writer = fs.createWriteStream(tempPath, { flags: 'wx', mode: 0o600 });
 
   try {
-    await pipeline(stream, meter, writer);
+    await pipeline(stream, meter, writer, options.signal ? { signal: options.signal } : {});
 
     const digest = hash.digest();
     const shouldVerify = (options.verifyHash ?? true) && descriptor.fileSha256 !== undefined;
@@ -289,6 +281,15 @@ export async function downloadMuseMediaToFile(
       verifySha256(digest, descriptor.fileSha256);
     }
 
+    // Replacing an existing file keeps its permissions; a new file stays 0600.
+    const existing = await fs.promises.stat(filePath).catch(() => null);
+    if (existing) {
+      await fs.promises.chmod(tempPath, existing.mode & 0o7777);
+    }
+
+    if (options.signal?.aborted) {
+      throw toAbortError(options.signal);
+    }
     await fs.promises.rename(tempPath, filePath);
 
     return {
@@ -297,6 +298,7 @@ export async function downloadMuseMediaToFile(
     };
   } catch (err) {
     await fs.promises.unlink(tempPath).catch(() => {});
-    throw err;
+    // `pipeline({ signal })` wraps the reason in a generic AbortError; surface the caller's reason as the stream API does.
+    throw options.signal?.aborted ? toAbortError(options.signal) : err;
   }
 }

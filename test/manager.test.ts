@@ -1199,4 +1199,205 @@ describe('manager', () => {
 
     muse.destroy();
   });
+
+  it('P3.1 #13: destroy() rejects a send that is still uploading media and never sends the stanza', async () => {
+    const fake = createFakeHost();
+    let releaseUpload!: () => void;
+    let uploadSignal: AbortSignal | undefined;
+    fake.host.uploadMms = (request) => {
+      uploadSignal = request.signal;
+      return new Promise((resolve) => {
+        releaseUpload = () =>
+          resolve({
+            mediaUrl: 'https://mmg.whatsapp.net/o1/v/t24/image',
+            directPath: '/o1/v/t24/image',
+            mediaKey: new Uint8Array(32).fill(0x31),
+            fileSha256: new Uint8Array(32).fill(0x32),
+            fileEncSha256: new Uint8Array(32).fill(0x33),
+            fileLength: 3,
+            mediaKeyTimestamp: 1700000000,
+          });
+      });
+    };
+    const store = createMemoryMuseKeyStore();
+    await store.set({ 'wasa-root-secret': { default: rootRecord } });
+    const muse = createMuseManager(fake.host, { store });
+
+    const sending = muse.sendMessage({ image: new Uint8Array([1, 2, 3]), mimetype: 'image/jpeg' });
+    const settled = sending.then(
+      () => 'resolved',
+      (err: Error) => `rejected:${err.message}`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    muse.destroy();
+
+    const outcome = await Promise.race([
+      settled,
+      new Promise<string>((resolve) => setTimeout(() => resolve('still pending'), 100)),
+    ]);
+    assert.match(outcome, /^rejected:.*destroyed/);
+    assert.equal(uploadSignal?.aborted, true);
+
+    releaseUpload();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(fake.sentNodes.length, 0);
+  });
+
+  it('P3.1 #2: commits SyncD root secrets in delivery order even when an older store write is slower', async () => {
+    const fake = createFakeHost();
+    const base = createMemoryMuseKeyStore();
+    let delayNextWrite = true;
+    const store = {
+      get: base.get.bind(base),
+      set: async (data: Parameters<typeof base.set>[0]) => {
+        if (delayNextWrite) {
+          delayNextWrite = false;
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        }
+        return base.set(data);
+      },
+    };
+    const muse = createMuseManager(fake.host, { store });
+    const older: WasaRootSecretRecord = {
+      botJid,
+      updatedAtMs: 1,
+      entries: [{ id: 'OLD', secret: new Uint8Array(32).fill(1), epoch: '1', status: 1 }],
+    };
+    const newer: WasaRootSecretRecord = {
+      botJid,
+      updatedAtMs: 2,
+      entries: [{ id: 'NEW', secret: new Uint8Array(32).fill(2), epoch: '2', status: 1 }],
+    };
+    const readyOrder: string[] = [];
+    muse.on('ready', (record) => readyOrder.push(record.entries[0]!.id));
+
+    void fake.emitSyncD(older);
+    void fake.emitSyncD(newer);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    assert.deepEqual(readyOrder, ['OLD', 'NEW']);
+    assert.equal((await muse.getRootSecret({ resyncIfMissing: false })).entries[0]!.id, 'NEW');
+    const stored = await base.get('wasa-root-secret', [selfLid, `${selfLid}:${botJid}`]);
+    assert.equal(stored[selfLid]?.entries[0]?.id, 'NEW');
+    assert.equal(stored[`${selfLid}:${botJid}`]?.entries[0]?.id, 'NEW');
+    muse.destroy();
+  });
+
+  it('P3.1 #2: sends with the ACTIVE entry of highest epoch and refuses to send with only INACTIVE entries (APK GZG.A00)', async () => {
+    const fake = createFakeHost();
+    const store = createMemoryMuseKeyStore();
+    const multi: WasaRootSecretRecord = {
+      botJid,
+      updatedAtMs: 1,
+      entries: [
+        { id: 'ACTIVE_E1', secret: new Uint8Array(32).fill(1), epoch: '1', status: 1 },
+        { id: 'INACTIVE_E9', secret: new Uint8Array(32).fill(9), epoch: '9', status: 0 },
+        { id: 'ACTIVE_E5', secret: new Uint8Array(32).fill(5), epoch: '5', status: 1 },
+      ],
+    };
+    await store.set({ 'wasa-root-secret': { default: multi } });
+    const muse = createMuseManager(fake.host, { store });
+    await muse.sendText('hi');
+    const outer = proto.Message.decode(unpadRandomMax16(fake.encryptedCalls[0]!.plaintext));
+    assert.equal(outer.secretEncryptedMessage?.targetMessageKey?.id, 'ACTIVE_E5');
+
+    const fake2 = createFakeHost();
+    const store2 = createMemoryMuseKeyStore();
+    await store2.set({
+      'wasa-root-secret': {
+        default: {
+          botJid,
+          updatedAtMs: 1,
+          entries: [{ id: 'ONLY_INACTIVE', secret: new Uint8Array(32).fill(3), epoch: '3', status: 0 }],
+        },
+      },
+    });
+    const muse2 = createMuseManager(fake2.host, { store: store2 });
+    await assert.rejects(muse2.sendText('hi'), /ACTIVE/);
+    assert.equal(fake2.sentNodes.length, 0);
+    muse.destroy();
+    muse2.destroy();
+  });
+
+  it('P3.1 #3: fetchIdentity() sends channel.bootstrap to the same bot it filters identity.updated for', async () => {
+    const botA = '1000000000000001@bot';
+    const botB = '2000000000000002@bot';
+    const recordA: WasaRootSecretRecord = {
+      botJid: botA,
+      updatedAtMs: 1,
+      entries: [{ id: 'A', secret: new Uint8Array(32).fill(0xa), epoch: '1', status: 1 }],
+    };
+    const recordB: WasaRootSecretRecord = {
+      botJid: botB,
+      updatedAtMs: 2,
+      entries: [{ id: 'B', secret: new Uint8Array(32).fill(0xb), epoch: '1', status: 1 }],
+    };
+    const destinations: string[] = [];
+    for (let depth = 0; depth <= 12; depth += 1) {
+      const fake = createFakeHost();
+      const base = createMemoryMuseKeyStore();
+      await base.set({ 'wasa-root-secret': { default: recordA } });
+      let armed = true;
+      const store = {
+        set: base.set.bind(base),
+        get: async (...args: Parameters<typeof base.get>) => {
+          const result = await base.get(...args);
+          if (armed) {
+            armed = false;
+            let fire: () => void = () => void fake.emitSyncD(recordB);
+            for (let i = 0; i < depth; i += 1) {
+              const next = fire;
+              fire = () => queueMicrotask(next);
+            }
+            queueMicrotask(fire);
+          }
+          return result;
+        },
+      };
+      const muse = createMuseManager(fake.host, { store });
+      const pending = muse.fetchIdentity({ timeoutMs: 200 });
+      void pending.catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      destinations.push(`${depth}:${fake.sentNodes[0]?.attrs.to}`);
+      muse.destroy();
+    }
+    assert.deepEqual(
+      destinations.filter((entry) => !entry.endsWith(botA)),
+      [],
+      'bootstrap destination diverged from the bot captured for the identity filter',
+    );
+  });
+
+  it('P3.1 #2: a stale store read never overwrites a newer committed root secret in the cache', async () => {
+    const fake = createFakeHost();
+    const base = createMemoryMuseKeyStore();
+    const stale: WasaRootSecretRecord = {
+      botJid,
+      updatedAtMs: 1,
+      entries: [{ id: 'STALE', secret: new Uint8Array(32).fill(1), epoch: '1', status: 1 }],
+    };
+    const fresh: WasaRootSecretRecord = {
+      botJid,
+      updatedAtMs: 2,
+      entries: [{ id: 'FRESH', secret: new Uint8Array(32).fill(2), epoch: '2', status: 1 }],
+    };
+    await base.set({ 'wasa-root-secret': { default: stale } });
+    let armed = true;
+    const store = {
+      set: base.set.bind(base),
+      get: async (...args: Parameters<typeof base.get>) => {
+        const result = await base.get(...args);
+        if (armed) {
+          armed = false;
+          await fake.emitSyncD(fresh);
+        }
+        return result;
+      },
+    };
+    const muse = createMuseManager(fake.host, { store });
+    await muse.sendText('hi');
+    const outer = proto.Message.decode(unpadRandomMax16(fake.encryptedCalls[0]!.plaintext));
+    assert.equal(outer.secretEncryptedMessage?.targetMessageKey?.id, 'FRESH');
+    muse.destroy();
+  });
 });

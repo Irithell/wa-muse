@@ -51,6 +51,7 @@ import {
 import {
   createMemoryMuseKeyStore,
   type MuseKeyStore,
+  type WasaRootSecretEntry,
   type WasaRootSecretRecord,
 } from './store.js';
 import {
@@ -323,6 +324,28 @@ function isMuseHost(value: WASocket | MuseHost): value is MuseHost {
   );
 }
 
+/** Settles like `promise`, but rejects with the abort reason as soon as `signal` aborts. */
+function rejectOnAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(signal.reason);
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export class MuseManager extends EventEmitter {
   private readonly host: MuseHost;
   private readonly store: MuseKeyStore;
@@ -338,7 +361,13 @@ export class MuseManager extends EventEmitter {
   private readonly rpcWaiters = new Map<string, (res: MuseRpcResult) => void>();
   private readonly askQueues = new Map<string, Promise<void>>();
   private readonly typedEv = new TypedMuseEv();
-  private cachedRootSecret: WasaRootSecretRecord | null = null;
+  /** Last committed (or first loaded) record per bot; a store read never overwrites a committed record. */
+  private readonly rootSecretsByBot = new Map<string, WasaRootSecretRecord>();
+  /** Bot used when a caller names none: the bot of the most recent SyncD commit. */
+  private currentBotJid: string | null = null;
+  /** SyncD records are committed one at a time, in delivery order. */
+  private rootCommitChain: Promise<void> = Promise.resolve();
+  private readonly activeSends = new Set<AbortController>();
   private destroyed = false;
 
   /** Typed event emitter (`messages.upsert`, `messages.update`, `agent.status`, `agent.identity`, `connection.update`). */
@@ -418,8 +447,15 @@ export class MuseManager extends EventEmitter {
     return this.host.ownLid() ?? this.host.ownPn() ?? DEFAULT_ROOT_SECRET_KEY;
   }
 
-  private async handleRootSecret(record: WasaRootSecretRecord): Promise<void> {
-    if (!selectActiveRootSecret(record)) {
+  private handleRootSecret(record: WasaRootSecretRecord): Promise<void> {
+    // Without the chain a slower store write for an older record would finish last and win (thread #2).
+    const commit = this.rootCommitChain.then(() => this.commitRootSecret(record));
+    this.rootCommitChain = commit.catch(() => {});
+    return commit;
+  }
+
+  private async commitRootSecret(record: WasaRootSecretRecord): Promise<void> {
+    if (this.destroyed || !selectActiveRootSecret(record)) {
       return;
     }
     const ns = this.getAccountNamespace();
@@ -446,17 +482,30 @@ export class MuseManager extends EventEmitter {
       this.emit('error', writeErr);
       return;
     }
-    this.cachedRootSecret = record;
+    this.rootSecretsByBot.set(record.botJid, record);
+    this.currentBotJid = record.botJid;
     this.emit('ready', record);
   }
 
+  /** Outbound keys follow the app (APK GZG.A00): the ACTIVE entry with the highest epoch, never an INACTIVE one. */
+  private selectOutboundRootSecret(record: WasaRootSecretRecord): WasaRootSecretEntry {
+    const active = selectActiveRootSecret(record, { strict: true });
+    if (!active) {
+      throw new Error(`WASA root_secret record for ${record.botJid} has no ACTIVE 32-byte entry`);
+    }
+    return active;
+  }
+
+  private cachedRootSecretFor(botJid?: string): WasaRootSecretRecord | null {
+    const key = botJid ?? this.currentBotJid;
+    const cached = key ? this.rootSecretsByBot.get(key) : undefined;
+    return cached && selectActiveRootSecret(cached) ? cached : null;
+  }
+
   private async resolveRootSecretRecord(botJid?: string): Promise<WasaRootSecretRecord | null> {
-    if (
-      this.cachedRootSecret &&
-      selectActiveRootSecret(this.cachedRootSecret) &&
-      (!botJid || this.cachedRootSecret.botJid === botJid)
-    ) {
-      return this.cachedRootSecret;
+    const cached = this.cachedRootSecretFor(botJid);
+    if (cached) {
+      return cached;
     }
 
     const ns = this.getAccountNamespace();
@@ -486,8 +535,14 @@ export class MuseManager extends EventEmitter {
       }
     }
 
+    // A SyncD commit that landed while the store was being read is newer than what the read returned.
+    const committed = this.cachedRootSecretFor(botJid);
+    if (committed) {
+      return committed;
+    }
     if (found) {
-      this.cachedRootSecret = found;
+      this.rootSecretsByBot.set(found.botJid, found);
+      this.currentBotJid ??= found.botJid;
     }
     return found;
   }
@@ -854,6 +909,7 @@ export class MuseManager extends EventEmitter {
   private async buildOutboundPayload(
     content: MuseMessageContent,
     options: MuseSendTextOptions,
+    signal: AbortSignal,
   ): Promise<{
     messageFields: proto.IMessage;
     stanzaType: 'text' | 'media';
@@ -873,6 +929,7 @@ export class MuseManager extends EventEmitter {
         bytes: content.image,
         mediaType: 'image',
         timeoutMs: options.mediaUploadTimeoutMs,
+        signal,
       });
       validateMmsUploadResult(uploaded);
       return {
@@ -902,6 +959,7 @@ export class MuseManager extends EventEmitter {
         bytes: content.document,
         mediaType: 'document',
         timeoutMs: options.mediaUploadTimeoutMs,
+        signal,
       });
       validateMmsUploadResult(uploaded);
       return {
@@ -934,6 +992,7 @@ export class MuseManager extends EventEmitter {
         bytes: content.audio,
         mediaType,
         timeoutMs: options.mediaUploadTimeoutMs,
+        signal,
       });
       validateMmsUploadResult(uploaded);
       return {
@@ -963,6 +1022,7 @@ export class MuseManager extends EventEmitter {
         bytes: content.sticker,
         mediaType: 'sticker',
         timeoutMs: options.mediaUploadTimeoutMs,
+        signal,
       });
       validateMmsUploadResult(uploaded);
       return {
@@ -993,6 +1053,7 @@ export class MuseManager extends EventEmitter {
         bytes: content.ptv,
         mediaType: 'ptv',
         timeoutMs: options.mediaUploadTimeoutMs,
+        signal,
       });
       validateMmsUploadResult(uploaded);
       return {
@@ -1020,6 +1081,7 @@ export class MuseManager extends EventEmitter {
       bytes: content.video,
       mediaType: 'video',
       timeoutMs: options.mediaUploadTimeoutMs,
+      signal,
     });
     validateMmsUploadResult(uploaded);
     return {
@@ -1048,12 +1110,24 @@ export class MuseManager extends EventEmitter {
     options: MuseSendTextOptions = {},
   ): Promise<MuseSentMessage> {
     this.assertNotDestroyed();
+    // destroy() aborts this controller: the send rejects at once even if the host ignores the signal (thread #13).
+    const controller = new AbortController();
+    this.activeSends.add(controller);
+    try {
+      return await rejectOnAbort(this.sendMessageWithSignal(content, options, controller.signal), controller.signal);
+    } finally {
+      this.activeSends.delete(controller);
+    }
+  }
+
+  private async sendMessageWithSignal(
+    content: MuseMessageContent,
+    options: MuseSendTextOptions,
+    signal: AbortSignal,
+  ): Promise<MuseSentMessage> {
 
     const record = await this.getRootSecret({ botJid: options.botJid ?? this.defaultBotJid });
-    const active = selectActiveRootSecret(record);
-    if (!active) {
-      throw new Error('WASA root_secret record has no valid 32-byte entry');
-    }
+    const active = this.selectOutboundRootSecret(record);
 
     const botJid = options.botJid ?? record.botJid;
     const selfLid = this.host.ownLid();
@@ -1067,6 +1141,7 @@ export class MuseManager extends EventEmitter {
     const { messageFields, stanzaType, encMediaType } = await this.buildOutboundPayload(
       content,
       options,
+      signal,
     );
 
     const stanzaId = this.host.generateStanzaId();
@@ -1171,6 +1246,7 @@ export class MuseManager extends EventEmitter {
     }
 
     this.assertNotDestroyed();
+    signal.throwIfAborted();
     const ackWatcher = this.host.watchAck(stanzaId, options.ackTimeoutMs ?? 15_000);
     try {
       await this.host.sendNode({
@@ -1493,10 +1569,7 @@ export class MuseManager extends EventEmitter {
     const requestBytes = encodeHatchMetadataRequest(method, params, options.acceptsGzip ?? true);
 
     const record = await this.getRootSecret({ botJid: options.botJid ?? this.defaultBotJid });
-    const active = selectActiveRootSecret(record);
-    if (!active) {
-      throw new Error('WASA root_secret record has no valid 32-byte entry');
-    }
+    const active = this.selectOutboundRootSecret(record);
 
     const botJid = options.botJid ?? record.botJid;
     const senderJid = this.host.ownLid() ?? this.host.ownPn();
@@ -1679,8 +1752,11 @@ export class MuseManager extends EventEmitter {
   async fetchIdentity(options: MuseRpcOptions = {}): Promise<MuseIdentityEvent> {
     this.assertNotDestroyed();
     const timeoutMs = options.timeoutMs ?? 30_000;
-    const expectedBotJid =
-      options.botJid ?? this.defaultBotJid ?? (await this.resolveRootSecretRecord())?.botJid;
+    // Resolve the bot once and pass it explicitly, as the app does (HatchBootstrapRequest): resolving it again in
+    // requestMetadata could pick a different bot if a SyncD commit lands in between (thread #3).
+    const expectedBotJid = (
+      await this.getRootSecret({ botJid: options.botJid ?? this.defaultBotJid })
+    ).botJid;
 
     let cancelIdentity!: (err: Error) => void;
     const identityPromise = new Promise<MuseIdentityEvent>((resolve, reject) => {
@@ -1702,7 +1778,7 @@ export class MuseManager extends EventEmitter {
       cancelIdentity = fail;
 
       const onIdentity = (evt: MuseIdentityEvent, fromBotJid: string): void => {
-        if (expectedBotJid && fromBotJid !== expectedBotJid) {
+        if (fromBotJid !== expectedBotJid) {
           return;
         }
         cleanup();
@@ -1724,7 +1800,7 @@ export class MuseManager extends EventEmitter {
     void identityPromise.catch(() => {});
 
     try {
-      await this.bootstrap(['identity.updated'], options);
+      await this.bootstrap(['identity.updated'], { ...options, botJid: expectedBotJid });
     } catch (err) {
       cancelIdentity(err instanceof Error ? err : new Error(String(err)));
       throw err;
@@ -1804,7 +1880,12 @@ export class MuseManager extends EventEmitter {
       return;
     }
     this.destroyed = true;
-    this.rejectPendingWaiters(new Error('MuseManager destroyed'));
+    const destroyedErr = new Error('MuseManager destroyed');
+    for (const controller of this.activeSends) {
+      controller.abort(destroyedErr);
+    }
+    this.activeSends.clear();
+    this.rejectPendingWaiters(destroyedErr);
     this.rootWaiters.clear();
     this.identityWaiters.clear();
     for (const dispose of this.disposers) {

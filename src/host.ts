@@ -41,6 +41,8 @@ export interface MmsUploadRequest {
   bytes: Uint8Array;
   mediaType: MediaType;
   timeoutMs?: number;
+  /** Aborted when the send is cancelled (e.g. `MuseManager.destroy()`); hosts should stop the upload. */
+  signal?: AbortSignal;
 }
 
 export interface MmsUploadResult {

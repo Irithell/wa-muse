@@ -67,36 +67,52 @@ describe('syncd', () => {
     assert.equal(parseWasaRootSecretFromSyncActionData(new Uint8Array([0xff, 0xff])), null);
   });
 
-  it('rejects non-32-byte secrets and decodes signed int64 negative epochs', () => {
+  function buildWasaData(entries: Buffer[]): Buffer {
+    const actionBytes = Buffer.concat(entries.map((entry) => encodeLenDelimited(1, entry)));
+    const valueBytes = encodeLenDelimited(89, actionBytes);
+    const indexBytes = Buffer.from(JSON.stringify(['wasa_root_secret', '1000000000000002@bot']), 'utf8');
+    return Buffer.concat([encodeLenDelimited(1, indexBytes), encodeLenDelimited(2, valueBytes)]);
+  }
+
+  const negOneVarint = Buffer.from([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+  const goodEntry = Buffer.concat([
+    encodeLenDelimited(1, Buffer.from('GOOD_ID', 'utf8')),
+    encodeLenDelimited(2, new Uint8Array(32).fill(0x22)),
+    Buffer.from([0x18]),
+    negOneVarint,
+    Buffer.from([0x20, 0x01]),
+  ]);
+
+  it('decodes signed int64 negative epochs', () => {
+    const parsed = parseWasaRootSecretFromSyncActionData(buildWasaData([goodEntry]));
+    assert.ok(parsed);
+    assert.equal(parsed.entries.length, 1);
+    assert.equal(parsed.entries[0]?.id, 'GOOD_ID');
+    assert.equal(parsed.entries[0]?.epoch, '-1');
+  });
+
+  it('P3.1 #8: rejects the whole mutation when any entry has a non-32-byte secret (APK GX6.A00 throws)', () => {
     const badEntry = Buffer.concat([
       encodeLenDelimited(1, Buffer.from('BAD_ID', 'utf8')),
       encodeLenDelimited(2, Buffer.alloc(16, 0x11)),
       Buffer.from([0x18, 0x01, 0x20, 0x01]),
     ]);
-    const validSecret = new Uint8Array(32).fill(0x22);
-    const negOneVarint = Buffer.from([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
-    const goodEntry = Buffer.concat([
-      encodeLenDelimited(1, Buffer.from('GOOD_ID', 'utf8')),
-      encodeLenDelimited(2, validSecret),
-      Buffer.from([0x18]),
-      negOneVarint,
-      Buffer.from([0x20, 0x01]),
-    ]);
-    const actionBytes = Buffer.concat([
-      encodeLenDelimited(1, badEntry),
-      encodeLenDelimited(1, goodEntry),
-    ]);
-    const valueBytes = encodeLenDelimited(89, actionBytes);
-    const indexBytes = Buffer.from(JSON.stringify(['wasa_root_secret', '1000000000000002@bot']), 'utf8');
-    const dataBytes = Buffer.concat([
-      encodeLenDelimited(1, indexBytes),
-      encodeLenDelimited(2, valueBytes),
-    ]);
+    assert.equal(parseWasaRootSecretFromSyncActionData(buildWasaData([badEntry, goodEntry])), null);
+  });
 
-    const parsed = parseWasaRootSecretFromSyncActionData(dataBytes);
-    assert.ok(parsed);
-    assert.equal(parsed.entries.length, 1);
-    assert.equal(parsed.entries[0]?.id, 'GOOD_ID');
-    assert.equal(parsed.entries[0]?.epoch, '-1');
+  it('P3.1 #8: rejects (without throwing) a mutation whose entry bytes are not valid protobuf', () => {
+    const data = buildWasaData([Buffer.from([0x80]), goodEntry]);
+    let result: unknown = 'threw';
+    try {
+      result = parseWasaRootSecretFromSyncActionData(data);
+    } catch {
+      result = 'threw';
+    }
+    assert.equal(result, null);
+  });
+
+  it('P3.1 #8: rejects a mutation with an entry missing its id', () => {
+    const noId = Buffer.concat([encodeLenDelimited(2, new Uint8Array(32).fill(0x33)), Buffer.from([0x18, 0x01, 0x20, 0x01])]);
+    assert.equal(parseWasaRootSecretFromSyncActionData(buildWasaData([noId, goodEntry])), null);
   });
 });
