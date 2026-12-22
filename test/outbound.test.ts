@@ -7,80 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { describe, it } from 'node:test';
-import { proto, unpadRandomMax16 } from 'baileys';
-import { decryptWasaMessage } from '../src/crypto.js';
-import type { MuseBinaryNode, MuseHost } from '../src/host.js';
-import { createMuseManager, type MuseMessageContent, type MuseSendTextOptions } from '../src/manager.js';
-import { createMemoryMuseKeyStore } from '../src/store.js';
-
-const botJid = '1000000000000001@bot';
-const selfLid = '10000000000001@lid';
-const rootSecret = new Uint8Array(32).fill(7);
-
-async function setup(uploadResult: { directPath?: string } = {}) {
-  const sentNodes: MuseBinaryNode[] = [];
-  const plaintexts: Array<{ jid: string; message: proto.Message }> = [];
-  const uploads: Array<{ encFilePath: string; encSha256: string }> = [];
-  let seq = 0;
-  const host = {
-    ownLid: () => selfLid,
-    ownPn: () => undefined,
-    isConnected: () => true,
-    generateStanzaId: () => `STZ_${++seq}`,
-    getSignedDeviceIdentity: () => new Uint8Array([1]),
-    ensureBotSession: async () => {},
-    hasSignalSession: async () => true,
-    encryptSignal: async (jid: string, padded: Uint8Array) => {
-      plaintexts.push({ jid, message: proto.Message.decode(unpadRandomMax16(padded)) });
-      return { type: 'msg', ciphertext: padded };
-    },
-    sendNode: async (node: MuseBinaryNode) => void sentNodes.push(node),
-    query: async () => ({ tag: 'iq', attrs: {} }),
-    watchAck: (id: string) => ({ promise: Promise.resolve({ id }), cancel: () => {} }),
-    resyncAppState: async () => {},
-    downloadMms: async () => new Uint8Array(),
-    downloadMmsStream: async () => Readable.from([]),
-    uploadEncryptedMms: async (encFilePath: string) => {
-      uploads.push({ encFilePath, encSha256: sha256(fs.readFileSync(encFilePath)) });
-      return { mediaUrl: 'https://mmg.whatsapp.net/o1/v/t24/file', directPath: '/o1/v/t24/file', ...uploadResult };
-    },
-    onMsmsg: () => () => {},
-    onSyncDRootSecret: () => () => {},
-    onReceipt: () => () => {},
-    onConnectionChange: () => () => {},
-  } as unknown as MuseHost;
-  const store = createMemoryMuseKeyStore();
-  await store.set({
-    'wasa-root-secret': {
-      default: { botJid, updatedAtMs: 1, entries: [{ id: 'ROOT', secret: rootSecret, epoch: '1', status: 1 }] },
-    },
-  });
-  const muse = createMuseManager(host, { store });
-
-  /** Decrypts the last stanza: what the bot receives, what our own phone receives, and the stanza attributes. */
-  const lastSent = () => {
-    const node = sentNodes.at(-1)!;
-    const outer = plaintexts.filter((p) => p.jid === botJid).at(-1)!.message.secretEncryptedMessage!;
-    const inner = proto.Message.decode(
-      decryptWasaMessage({
-        rootSecret,
-        stanzaId: node.attrs.id!,
-        senderLidJid: selfLid,
-        botJid,
-        encIv: outer.encIv!,
-        encPayload: outer.encPayload!,
-      }),
-    );
-    const participants = (node.content as MuseBinaryNode[])[0]!.content as MuseBinaryNode[];
-    return {
-      inner,
-      own: plaintexts.filter((p) => p.jid === selfLid).at(-1)!.message.deviceSentMessage!.message!,
-      type: node.attrs.type,
-      mediatypes: participants.map((to) => (to.content as MuseBinaryNode[])[0]!.attrs.mediatype),
-    };
-  };
-  return { muse, sentNodes, uploads, lastSent };
-}
+import type { proto } from 'baileys';
+import type { MuseMessageContent } from '../src/manager.js';
+import { botJid, selfLid, setup, sha256 } from './helpers.js';
 
 const bytes = new Uint8Array([1, 2, 3, 4, 5]);
 
@@ -155,7 +84,6 @@ describe('outbound characterization (behaviour that must survive the builder swa
   });
 });
 
-const sha256 = (data: Uint8Array): string => crypto.createHash('sha256').update(data).digest('hex');
 const muted = (content: unknown): MuseMessageContent => content as MuseMessageContent;
 
 describe('P3.3 unified builder', () => {

@@ -569,7 +569,7 @@ describe('manager', () => {
     });
 
     const noPayloadProto = proto.Message.encode({
-      conversation: 'plain non-rich message',
+      protocolMessage: {},
     }).finish();
     await fake.emitMsmsg({
       stanzaId: 'DROP_NO_PAYLOAD',

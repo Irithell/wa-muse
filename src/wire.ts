@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
-import { MEDIA_HKDF_KEY_MAPPING, proto, type MediaType } from 'baileys';
+import { MEDIA_HKDF_KEY_MAPPING, normalizeMessageContent, proto, type MediaType } from 'baileys';
 
 export type MuseMediaKind = 'generated' | 'attachment' | 'avatar' | 'unknown';
-export type MuseMediaOrigin = 'file_metadata' | 'identity' | 'scan';
+export type MuseMediaOrigin = 'file_metadata' | 'identity' | 'scan' | 'message';
 
 export interface MuseMediaDescriptor {
   /** Deterministic identifier: hex(fileSha256) when present, otherwise SHA-256 hex of directPath. */
@@ -188,6 +188,7 @@ export interface MuseRichResource {
 }
 
 export interface MuseRichResponse {
+  /** Empty for ordinary (non-rich) messages. */
   responseId: string;
   text: string;
   sections: string[];
@@ -645,6 +646,85 @@ function parseOptionalJsonObject(value: unknown): Record<string, unknown> | unde
 }
 
 /** Parses `richResponseMessage.unifiedResponse` (direct or inside `protocolMessage.editedMessage`). */
+/** Parses the text and media of an ordinary (non-rich) message. Returns `null` when it has neither. */
+export function parsePlainMessage(message: proto.IMessage): MuseRichResponse | null {
+  const content = normalizeMessageContent(message);
+  if (!content) {
+    return null;
+  }
+  const candidates = [
+    ['image', content.imageMessage],
+    ['video', content.videoMessage],
+    ['ptv', content.ptvMessage],
+    [content.audioMessage?.ptt ? 'ptt' : 'audio', content.audioMessage],
+    ['document', content.documentMessage],
+    ['sticker', content.stickerMessage],
+  ] as const;
+  const [mediaType, source] = candidates.find(([, item]) => item) ?? [];
+  const caption = source && 'caption' in source ? source.caption : undefined;
+  const text = content.conversation || content.extendedTextMessage?.text || caption || '';
+
+  const media: MuseMediaDescriptor[] = [];
+  if (mediaType && source?.directPath?.startsWith('/') && source.mediaKey?.length === 32) {
+    const { directPath, mediaKey } = source;
+    const fileSha256 = source.fileSha256?.length === 32 ? source.fileSha256 : undefined;
+    media.push({
+      id: fileSha256
+        ? Buffer.from(fileSha256).toString('hex')
+        : crypto.createHash('sha256').update(directPath).digest('hex'),
+      kind: 'attachment',
+      origin: 'message',
+      directPath,
+      mediaKey,
+      mimeType: source.mimetype ?? 'application/octet-stream',
+      mediaType,
+      fileSha256,
+      fileEncSha256: source.fileEncSha256?.length === 32 ? source.fileEncSha256 : undefined,
+      fileLength: Number(source.fileLength) || undefined,
+      width: ('width' in source && source.width) || undefined,
+      height: ('height' in source && source.height) || undefined,
+      seconds: ('seconds' in source && source.seconds) || undefined,
+      filename: ('fileName' in source && source.fileName) || undefined,
+    });
+  }
+  if (!text && media.length === 0) {
+    return null;
+  }
+  return { responseId: '', text, sections: text ? [text] : [], media, inlineWidgets: [], resources: [], raw: {} };
+}
+
+/** Converts Muse media into the protobuf Baileys expects, e.g. for `downloadMediaMessage()`. */
+export function museMediaToMessage(media: MuseMediaDescriptor): proto.IMessage {
+  const fields = {
+    url: media.url,
+    directPath: media.directPath,
+    mediaKey: media.mediaKey,
+    mimetype: media.mimeType,
+    fileSha256: media.fileSha256,
+    fileEncSha256: media.fileEncSha256,
+    fileLength: media.fileLength,
+  };
+  const { width, height, seconds } = media;
+  switch (media.mediaType) {
+    case 'image':
+      return { imageMessage: { ...fields, width, height } };
+    case 'video':
+    case 'gif':
+      return { videoMessage: { ...fields, width, height, seconds, gifPlayback: media.mediaType === 'gif' } };
+    case 'ptv':
+      return { ptvMessage: { ...fields, width, height, seconds } };
+    case 'audio':
+    case 'ptt':
+      return { audioMessage: { ...fields, seconds, ptt: media.mediaType === 'ptt' } };
+    case 'document':
+      return { documentMessage: { ...fields, fileName: media.filename } };
+    case 'sticker':
+      return { stickerMessage: { ...fields, width, height } };
+    default:
+      throw new Error(`Media type "${media.mediaType}" has no message form`);
+  }
+}
+
 export function parseRichResponseMessage(message: proto.IMessage): MuseRichResponse | null {
   const rich =
     message.richResponseMessage ?? message.protocolMessage?.editedMessage?.richResponseMessage;

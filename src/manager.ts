@@ -60,6 +60,7 @@ import {
 import {
   encodeHatchMetadataRequest,
   parseControlEventMessage,
+  parsePlainMessage,
   parseRichResponseMessage,
   sanitizeLogPayload,
   type MuseActivityUpdatedEvent,
@@ -102,7 +103,11 @@ export interface MuseMessageKey {
 }
 
 export interface MuseMessage {
+  /** `key.id` is the same for every chunk of a streamed message. */
   key: MuseMessageKey;
+  /** The decrypted content. Streaming edits are already unwrapped. */
+  message: proto.IMessage;
+  /** Server time, in seconds. */
   timestamp: number;
   text: string;
   sections: string[];
@@ -113,9 +118,17 @@ export interface MuseMessage {
 
 export type { MuseMediaInput, MuseMessageContent } from './outbound.js';
 
+export interface MuseReaction {
+  key: MuseMessageKey;
+  reaction: { key: MuseMessageKey; text: string };
+}
+
 export interface MuseEvEvents {
-  'messages.upsert': [payload: { messages: MuseMessage[]; type: 'notify' }];
+  /** `append` marks messages queued while this device was offline, as in Baileys. */
+  'messages.upsert': [payload: { messages: MuseMessage[]; type: 'notify' | 'append' }];
   'messages.update': [updates: MuseMessage[]];
+  /** `key` is the reacted message; `reaction.key` is the reaction itself. An empty `text` removes it. */
+  'messages.reaction': [reactions: MuseReaction[]];
   'agent.status': [event: MuseAgentStatusEvent];
   'agent.identity': [event: MuseIdentityEvent];
   'connection.update': [update: { connected: boolean }];
@@ -158,6 +171,14 @@ class TypedMuseEv extends EventEmitter implements MuseEventEmitter {
 export interface MuseIncomingMessage extends MuseRichResponse {
   stanzaId: string;
   botJid: string;
+  /** `key.id` is the same for every chunk of a streamed message; `stanzaId` is not. */
+  key: MuseMessageKey;
+  /** The decrypted content. Streaming edits are already unwrapped. */
+  message: proto.IMessage;
+  /** Server time, in seconds. */
+  timestamp: number;
+  /** True when the message was queued while this device was offline. */
+  offline: boolean;
   editMode: MuseEditMode;
   editTargetId: string;
   isFinal: boolean;
@@ -277,17 +298,50 @@ function normalizeEditMode(raw: string): MuseEditMode {
 
 function toMuseMessage(incoming: MuseIncomingMessage): MuseMessage {
   return {
-    key: {
-      id: incoming.stanzaId,
-      remoteJid: incoming.botJid,
-      fromMe: false,
-    },
-    timestamp: Math.floor(Date.now() / 1000),
+    key: incoming.key,
+    message: incoming.message,
+    timestamp: incoming.timestamp,
     text: incoming.text,
     sections: incoming.sections,
     media: incoming.media,
     sessionId: incoming.sessionId,
     status: incoming.isFinal ? 'final' : 'streaming',
+  };
+}
+
+type ReplyListener = (msg: MuseIncomingMessage, serverTimestamp?: number) => void;
+
+/**
+ * Holds replies until the server ack says when the prompt was sent, then passes on only the ones that are not
+ * older. Replies queued while the device was offline would otherwise answer the wrong prompt.
+ */
+function createReplyGate(deliver: (msg: MuseIncomingMessage) => void): {
+  onReply: ReplyListener;
+  open: (ack: Record<string, string>) => void;
+} {
+  let held: Array<Parameters<ReplyListener>> | null = [];
+  let sentAt = NaN;
+  const onReply: ReplyListener = (msg, serverTimestamp) => {
+    if (held) {
+      held.push([msg, serverTimestamp]);
+      return;
+    }
+    const isStale =
+      serverTimestamp === undefined || Number.isNaN(sentAt) ? msg.offline : serverTimestamp < sentAt;
+    if (!isStale) {
+      deliver(msg);
+    }
+  };
+  return {
+    onReply,
+    open: (ack) => {
+      sentAt = Number(ack.t ?? NaN);
+      const pending = held ?? [];
+      held = null;
+      for (const args of pending) {
+        onReply(...args);
+      }
+    },
   };
 }
 
@@ -342,8 +396,8 @@ export class MuseManager extends EventEmitter {
   private readonly disposers: Array<() => void> = [];
   private readonly pendingWaiters = new Set<(err: Error) => void>();
   private readonly rootWaiters = new Set<(err: Error) => void>();
-  private readonly messageWaiters = new Set<(msg: MuseIncomingMessage) => void>();
-  private readonly streamWaiters = new Set<(msg: MuseIncomingMessage) => void>();
+  private readonly messageWaiters = new Set<ReplyListener>();
+  private readonly streamWaiters = new Set<ReplyListener>();
   private readonly identityWaiters = new Set<(evt: MuseIdentityEvent, botJid: string) => void>();
   private readonly rpcWaiters = new Map<string, (res: MuseRpcResult) => void>();
   private readonly askQueues = new Map<string, Promise<void>>();
@@ -357,7 +411,7 @@ export class MuseManager extends EventEmitter {
   private readonly activeSends = new Set<AbortController>();
   private destroyed = false;
 
-  /** Typed event emitter (`messages.upsert`, `messages.update`, `agent.status`, `agent.identity`, `connection.update`). */
+  /** Typed event emitter (`messages.upsert`, `messages.update`, `messages.reaction`, `agent.status`, `agent.identity`, `connection.update`). */
   public readonly ev: MuseEventEmitter;
 
   constructor(host: MuseHost, options: MuseManagerOptions = {}) {
@@ -705,8 +759,24 @@ export class MuseManager extends EventEmitter {
         return;
       }
 
-      const rich = parseRichResponseMessage(decoded);
-      if (!rich) {
+      const content = decoded.protocolMessage?.editedMessage ?? decoded;
+      const reaction = content.reactionMessage;
+      if (reaction?.key?.id) {
+        this.typedEv.emitTyped('messages.reaction', [
+          {
+            // Muse writes the key from its own side, so a message of ours is not "fromMe" there.
+            key: { id: reaction.key.id, remoteJid: stanza.from, fromMe: !reaction.key.fromMe },
+            reaction: {
+              key: { id: stanza.stanzaId, remoteJid: stanza.from, fromMe: false },
+              text: reaction.text ?? '',
+            },
+          },
+        ]);
+        return;
+      }
+
+      const parsed = parseRichResponseMessage(content) ?? parsePlainMessage(content);
+      if (!parsed) {
         this.emitDebug('no_payload', meta, () => ({
           keys: Object.keys(proto.Message.toObject(decoded)),
         }));
@@ -716,9 +786,13 @@ export class MuseManager extends EventEmitter {
       const editMode = normalizeEditMode(stanza.editMode);
       const isFinal = editMode === 'last' || editMode === 'full';
       const incoming: MuseIncomingMessage = {
-        ...rich,
+        ...parsed,
         stanzaId: stanza.stanzaId,
         botJid: stanza.from,
+        key: { id: stanza.editTargetId || stanza.stanzaId, remoteJid: stanza.from, fromMe: false },
+        message: content,
+        timestamp: stanza.timestamp ?? Math.floor(Date.now() / 1000),
+        offline: stanza.offline ?? false,
         editMode,
         editTargetId: stanza.editTargetId,
         isFinal,
@@ -727,13 +801,16 @@ export class MuseManager extends EventEmitter {
 
       if (isFinal) {
         for (const waiter of [...this.messageWaiters]) {
-          waiter(incoming);
+          waiter(incoming, stanza.timestamp);
         }
-        this.typedEv.emitTyped('messages.upsert', { messages: [museMessage], type: 'notify' });
+        this.typedEv.emitTyped('messages.upsert', {
+          messages: [museMessage],
+          type: incoming.offline ? 'append' : 'notify',
+        });
         this.emit('message', incoming);
       } else {
         for (const waiter of [...this.streamWaiters]) {
-          waiter(incoming);
+          waiter(incoming, stanza.timestamp);
         }
         this.typedEv.emitTyped('messages.update', [museMessage]);
         this.emit('stream', incoming);
@@ -1095,6 +1172,7 @@ export class MuseManager extends EventEmitter {
     const expectedBotJid = options.botJid ?? this.defaultBotJid;
 
     let cancel!: (err: Error) => void;
+    let gate!: ReturnType<typeof createReplyGate>;
     const replyPromise = new Promise<MuseIncomingMessage>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -1104,7 +1182,7 @@ export class MuseManager extends EventEmitter {
           timer = undefined;
         }
         this.pendingWaiters.delete(fail);
-        this.messageWaiters.delete(onMessage);
+        this.messageWaiters.delete(gate.onReply);
       };
 
       const fail = (err: Error): void => {
@@ -1113,7 +1191,7 @@ export class MuseManager extends EventEmitter {
       };
       cancel = fail;
 
-      const onMessage = (msg: MuseIncomingMessage): void => {
+      gate = createReplyGate((msg) => {
         if (expectedBotJid && msg.botJid !== expectedBotJid) {
           return;
         }
@@ -1122,10 +1200,10 @@ export class MuseManager extends EventEmitter {
         }
         cleanup();
         resolve(msg);
-      };
+      });
 
       this.pendingWaiters.add(fail);
-      this.messageWaiters.add(onMessage);
+      this.messageWaiters.add(gate.onReply);
       timer = setTimeout(() => {
         fail(
           new DOMException(
@@ -1139,7 +1217,7 @@ export class MuseManager extends EventEmitter {
     void replyPromise.catch(() => {});
 
     try {
-      await this.sendMessage(content, options);
+      gate.open((await this.sendMessage(content, options)).ack);
     } catch (err) {
       cancel(err instanceof Error ? err : new Error(String(err)));
       throw err;
@@ -1271,8 +1349,8 @@ export class MuseManager extends EventEmitter {
           timer = undefined;
         }
         this.pendingWaiters.delete(fail);
-        this.messageWaiters.delete(onIncoming);
-        this.streamWaiters.delete(onIncoming);
+        this.messageWaiters.delete(gate.onReply);
+        this.streamWaiters.delete(gate.onReply);
       };
 
       const fail = (err: Error): void => {
@@ -1287,7 +1365,7 @@ export class MuseManager extends EventEmitter {
         wake();
       };
 
-      const onIncoming = (incoming: MuseIncomingMessage): void => {
+      const gate = createReplyGate((incoming) => {
         if (expectedBotJid && incoming.botJid !== expectedBotJid) {
           return;
         }
@@ -1316,11 +1394,11 @@ export class MuseManager extends EventEmitter {
           }
         }
         wake();
-      };
+      });
 
       this.pendingWaiters.add(fail);
-      this.messageWaiters.add(onIncoming);
-      this.streamWaiters.add(onIncoming);
+      this.messageWaiters.add(gate.onReply);
+      this.streamWaiters.add(gate.onReply);
       timer = setTimeout(() => {
         fail(
           new DOMException(
@@ -1331,8 +1409,9 @@ export class MuseManager extends EventEmitter {
       }, timeoutMs);
 
       try {
-        await this.sendMessage(content, effectiveOptions);
+        const { ack } = await this.sendMessage(content, effectiveOptions);
         sendSettled = true;
+        gate.open(ack);
         if (done || streamError) {
           releaseTurnOnce();
         }

@@ -19,6 +19,10 @@ export interface IncomingMsmsgStanza {
   editMode: string;
   editTargetId: string;
   targetSecretId?: string;
+  /** Server time of the message, in seconds. */
+  timestamp?: number;
+  /** True when the server had queued the message while this device was offline. */
+  offline?: boolean;
   encBytes: Uint8Array;
 }
 

@@ -126,6 +126,8 @@ function toIncomingMsmsgStanza(node: BinaryNode): IncomingMsmsgStanza | null {
     editMode: botNode?.attrs.edit ?? '',
     editTargetId: botNode?.attrs.edit_target_id ?? '',
     targetSecretId: metaNode?.attrs.target_id,
+    timestamp: Number(node.attrs.t) || undefined,
+    offline: node.attrs.offline !== undefined,
     encBytes: new Uint8Array(encNode.content),
   };
 }

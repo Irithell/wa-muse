@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `quoted` option to reply to a message sent by this account.
 - `key` and `message` on `MuseSentMessage`.
 - `relayMessage()` to send any `proto.IMessage` without content checks.
+- `message` (decrypted `proto.IMessage`) on received messages, plus `key`, `timestamp` and `offline` on `MuseIncomingMessage`.
+- `messages.reaction` event on `muse.ev`.
+- `museMediaToMessage()`, to use Baileys' `downloadMediaMessage()` with Muse media.
+- Optional `timestamp` and `offline` on `IncomingMsmsgStanza`.
 
 ### Changed
 
@@ -21,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Outbound messages are built by Baileys' `generateWAMessageContent()`. Text is sent as `extendedTextMessage` instead of `conversation`, and missing media metadata (duration, thumbnail, dimensions) is filled in when Baileys can compute it.
 - `sendMessage()` rejects unknown content fields, and `react`, `edit`, `delete`, `poll` and `event`, which Muse ignores. Unknown fields used to be dropped silently.
 - `ask()` and `askStream()` reject albums, which Muse may answer in more than one turn.
+- `messages.upsert` uses `type: 'append'` for messages queued while this device was offline.
+- `key.id` is the same for every chunk of a streamed message. It used to be the id of each chunk, still available as `stanzaId` on `MuseIncomingMessage`.
+- `timestamp` is the server time, not the time the message was processed.
+- Plain text and media messages from Muse are delivered in `messages.upsert` instead of only `debug` (`no_payload`).
+
+### Fixed
+
+- `ask()` and `askStream()` no longer resolve with a reply that is older than the prompt.
 
 ## [0.3.2] - 2026-12-21
 

@@ -81,6 +81,7 @@ export {
   type MuseRpcResult,
   type MuseSelectPaymentParams,
   type MuseSendTextOptions,
+  type MuseReaction,
   type MuseRelayOptions,
   type MuseSentMessage,
 } from './manager.js';
@@ -122,6 +123,7 @@ export {
   MAX_HATCH_METADATA_SYNC_BYTES,
   parseControlEventMessage,
   parseControlEventPayload,
+  museMediaToMessage,
   parseRichResponseMessage,
   parseRichResponsePayload,
   sanitizeLogPayload,

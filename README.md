@@ -129,6 +129,7 @@ await muse.sendMessage({ image: { url: './b.jpg' }, albumParentKey: album.key, c
 - `ask()` sends `prompt` (text string or `MuseMessageContent`) and resolves with the final `MuseIncomingMessage` (`edit="last"` or `edit="full"`). When Muse emits an intermediate `eventName === 'delta.presentation'` card (such as shopping product cards) before the assistant's textual summary, `ask()` defers past `delta.presentation` and resolves on the subsequent `message.assistant` reply while `message` and `messages.upsert` still emit both.
 - `askStream()` returns an `AsyncIterable<MuseMessage>` yielding each cumulative streaming update (`status: 'streaming'`, including any intermediate `delta.presentation` cards and their media) followed by the final reply (`status: 'final'`).
 - Rich responses expose structured `resources` (including parsed JSON `metadata` such as `domain` and `favicon_url`), `inlineWidgets`, `eventName`, and `eventPayload` alongside `text`, `sections`, and `media`.
+- Replies older than the prompt, such as ones queued while the device was offline, never answer `ask()` / `askStream()`.
 - Concurrent `ask()` / `askStream()` calls targeting the same `botJid` are serialized automatically so replies never cross wires.
 
 ```ts
@@ -143,7 +144,8 @@ for await (const chunk of muse.askStream('Explain WASA in two sentences', { time
 
 | `muse.ev` event | Direct event | Payload | Description |
 | --- | --- | --- | --- |
-| `messages.upsert` | `message` | `{ messages: MuseMessage[], type: 'notify' }` / `MuseIncomingMessage` | Final assistant reply (`edit="last"` / `edit="full"`). |
+| `messages.upsert` | `message` | `{ messages: MuseMessage[], type: 'notify' \| 'append' }` / `MuseIncomingMessage` | Final reply, plain text or media message (`edit="last"` / `edit="full"`). `append` (`offline: true` on the direct event) marks messages queued while this device was offline. |
+| `messages.reaction` | - | `MuseReaction[]` | Muse reacted to a message; `key` is the reacted message. |
 | `messages.update` | `stream` | `MuseMessage[]` / `MuseIncomingMessage` | Intermediate cumulative streaming chunks (`edit="first"` / `edit="inner"`). |
 | `agent.status` | `status` | `MuseAgentStatusEvent` | Real-time agent telemetry (`activityCode`, `activityText`, `sessionId`, `seq`). |
 | `agent.identity` | `identity` | `MuseIdentityEvent` | Agent profile/avatar update (`media` tagged `kind: 'avatar'`). |
@@ -159,6 +161,21 @@ for await (const chunk of muse.askStream('Explain WASA in two sentences', { time
 | — | `receipt` | `StanzaAckEvent` | Delivery and `read` receipts from `@bot`. |
 | — | `debug` | `MuseDebugEvent` | Sanitized diagnostic reasons for dropped/unhandled stanzas (`no_root_secret`, `decrypt_failed`, `unknown_control_event`, etc.). Zero overhead when no listener is attached. |
 | — | `error` | `Error` | Asynchronous errors raised while handling incoming stanzas. |
+
+Every message carries `message` (the decrypted `proto.IMessage`), the server `timestamp`, and a `key` whose `id` is the same for every chunk of a streamed message. To use Baileys' `downloadMediaMessage()` with media from a rich reply, convert it with `museMediaToMessage()`:
+
+```ts
+import { downloadMediaMessage } from 'baileys'
+import { museMediaToMessage } from 'wa-muse'
+
+muse.on('message', async (msg) => {
+  for (const media of msg.media) {
+    const bytes = await downloadMediaMessage({ key: msg.key, message: museMediaToMessage(media) }, 'buffer', {})
+  }
+})
+```
+
+Keep the socket open long enough for Baileys to work through its offline queue. It handles queued stanzas one at a time, across all chats, and the server resends the ones it did not reach on every new connection.
 
 ## Downloading Media (Selective & Streaming)
 
