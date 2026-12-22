@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Transform, type Readable } from 'node:stream';
+import { addAbortSignal, Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { getStream } from 'baileys';
 import type { MmsUploadResult, MuseHost } from './host.js';
 import type { MuseMediaDescriptor } from './wire.js';
 
@@ -28,6 +29,11 @@ export function validateOutboundMedia(
   if (bytes.length > maxBytes) {
     throw new Error(`Outbound media payload (${bytes.length} bytes) exceeds maxBytes limit (${maxBytes})`);
   }
+  validateOutboundMimetype(mimetype);
+}
+
+/** Rejects empty and executable MIME types. */
+export function validateOutboundMimetype(mimetype: string): void {
   const normalizedMime = mimetype.split(';')[0]?.trim().toLowerCase() ?? '';
   if (normalizedMime.length === 0) {
     throw new Error('Outbound media mimetype must not be empty');
@@ -35,6 +41,31 @@ export function validateOutboundMedia(
   if (BLOCKED_EXECUTABLE_MIME_TYPES.has(normalizedMime)) {
     throw new Error(`Outbound media mimetype "${normalizedMime}" is blocked`);
   }
+}
+
+/** Reads a URL or stream lazily, applying the same size limits as in-memory media while it is read. */
+export function limitOutboundStream(
+  media: { url: URL | string } | { stream: Readable },
+  maxBytes: number = DEFAULT_MAX_OUTBOUND_MEDIA_BYTES,
+  signal: AbortSignal,
+): Readable {
+  return Readable.from(
+    (async function* () {
+      const { stream } = await getStream(media, { signal });
+      addAbortSignal(signal, stream);
+      let size = 0;
+      for await (const chunk of stream) {
+        size += chunk.length;
+        if (size > maxBytes) {
+          throw new Error(`Outbound media payload exceeds maxBytes limit (${maxBytes})`);
+        }
+        yield chunk;
+      }
+      if (size === 0) {
+        throw new Error('Outbound media payload must not be empty');
+      }
+    })(),
+  );
 }
 
 /** Validates MMS upload metadata required to construct a valid WASA media protobuf. */

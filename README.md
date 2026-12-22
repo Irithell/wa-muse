@@ -89,7 +89,7 @@ await start()
 
 Sends a WASA end-to-end encrypted message to the linked `@bot` JID (`SecretEncryptedMessage` inside Signal) and simultaneously sends a plaintext `deviceSentMessage` to your own primary device so the official WhatsApp client renders the message cleanly without a compatibility tombstone. `sendText(text, options)` is an alias for `sendMessage({ text }, options)`.
 
-`sendMessage()`, `ask()`, and `askStream()` support text as well as outbound MMS media (`image`, `document`, `audio` / `ptt`, `video`, `sticker`, and `ptv`):
+`sendMessage()`, `ask()`, and `askStream()` take the Baileys message contents Muse was observed to understand: `text`, `image`, `document`, `audio` / `ptt`, `video`, `ptv`, `sticker`, `location`, and `contacts`, with optional `mentions` and `contextInfo`. Media can be bytes, `{ url }` (local path or HTTP URL) or `{ stream }`; `maxMediaBytes` (32 MiB by default) applies to all three.
 
 ```ts
 const sent = await muse.sendMessage(
@@ -110,7 +110,19 @@ const docReply = await muse.ask({
   fileName: 'notes.txt',
   caption: 'Summarize this file.',
 })
+
+// Reply to a message you sent
+await muse.sendMessage({ text: 'Explain this one again' }, { quoted: sent })
+
+// Album: send the parent, then each item (`sendMessage()` only, since Muse may answer in several turns)
+const album = await muse.sendMessage({ album: { expectedImageCount: 2 } })
+await muse.sendMessage({ image: { url: './a.jpg' }, albumParentKey: album.key })
+await muse.sendMessage({ image: { url: './b.jpg' }, albumParentKey: album.key, caption: 'Compare them.' })
 ```
+
+`react`, `edit`, `delete`, `poll`, and `event` are rejected: the server acks them, but Muse ignores them. Links in the text are never fetched for a preview.
+
+`muse.relayMessage(message, options?)` sends any `proto.IMessage` as is, without these checks. An `ack` only means the server accepted the stanza, not that Muse understood it.
 
 ### `muse.ask(prompt, options?)` & `muse.askStream(prompt, options?)`
 

@@ -1,5 +1,4 @@
 import { Buffer } from 'node:buffer';
-import fs from 'node:fs';
 import type { Readable } from 'node:stream';
 import {
   ALL_WA_PATCH_NAMES,
@@ -8,10 +7,8 @@ import {
   DEF_TAG_PREFIX,
   downloadContentFromMessage,
   encodeSignedDeviceIdentity,
-  encryptedStream,
   generateMessageIDV2,
   jidNormalizedUser,
-  type MediaType,
   parseAndInjectE2ESessions,
   proto,
   S_WHATSAPP_NET,
@@ -21,8 +18,6 @@ import type {
   AckWatcher,
   IncomingMsmsgStanza,
   MmsDownloadRequest,
-  MmsUploadRequest,
-  MmsUploadResult,
   MuseBinaryNode,
   MuseHost,
   MuseSignalCiphertext,
@@ -319,39 +314,11 @@ export function createBaileysMuseHost(
       return new Uint8Array(Buffer.concat(chunks));
     },
 
-    async uploadMms(request: MmsUploadRequest): Promise<MmsUploadResult> {
-      const uploadMediaType: MediaType =
-        request.mediaType === 'ptt'
-          ? 'audio'
-          : request.mediaType === 'ptv'
-            ? 'video'
-            : request.mediaType;
-      request.signal?.throwIfAborted();
-      const encrypted = await encryptedStream(Buffer.from(request.bytes), uploadMediaType);
-      try {
-        // shortcut: Baileys' waUploadToServer takes no signal, so an upload already in flight runs to its
-        // timeout; upgrade once upstream accepts one. The manager still rejects the send immediately.
-        request.signal?.throwIfAborted();
-        const uploaded = await sock.waUploadToServer(encrypted.encFilePath, {
-          fileEncSha256B64: Buffer.from(encrypted.fileEncSha256).toString('base64'),
-          mediaType: uploadMediaType,
-          timeoutMs: request.timeoutMs,
-        });
-        return {
-          mediaUrl: uploaded.mediaUrl,
-          directPath: uploaded.directPath,
-          mediaKey: new Uint8Array(encrypted.mediaKey),
-          fileSha256: new Uint8Array(encrypted.fileSha256),
-          fileEncSha256: new Uint8Array(encrypted.fileEncSha256),
-          fileLength: encrypted.fileLength,
-          mediaKeyTimestamp: Math.floor(Date.now() / 1000),
-        };
-      } finally {
-        await fs.promises.unlink(encrypted.encFilePath).catch(() => {});
-        if (encrypted.originalFilePath) {
-          await fs.promises.unlink(encrypted.originalFilePath).catch(() => {});
-        }
-      }
+    async uploadEncryptedMms(encFilePath, { signal, ...options }) {
+      // shortcut: Baileys' waUploadToServer takes no signal, so an upload already in flight runs to its
+      // timeout; upgrade once upstream accepts one. The manager still rejects the send immediately.
+      signal?.throwIfAborted();
+      return sock.waUploadToServer(encFilePath, options);
     },
 
     onMsmsg(handler: (stanza: IncomingMsmsgStanza) => void | Promise<void>): () => void {

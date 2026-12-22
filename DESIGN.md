@@ -19,7 +19,7 @@ All protocol logic (`crypto.ts`, `syncd.ts`, `wire.ts`, `graphql.ts`, `media.ts`
 | `watchAck(stanzaId, timeoutMs)` | `ws.on('TAG:' + stanzaId)` + `connection.update` cleanup + `DOMException('TimeoutError')` |
 | `resyncAppState(force)` | resets `app-state-sync-version` for `ALL_WA_PATCH_NAMES` when `force = true` (forcing full snapshot download on already-synced sessions), then calls `sock.resyncAppState(ALL_WA_PATCH_NAMES, force)` while tracking the host's active resync window |
 | `downloadMmsStream(request)` / `downloadMms(request)` | `downloadContentFromMessage` |
-| `uploadMms(request)` | `encryptedStream` + `sock.waUploadToServer` mapping `ptt -> audio` and `ptv -> video` for `MEDIA_PATH_MAP` compatibility (cleans up temp encrypted file in `finally`) |
+| `uploadEncryptedMms(encFilePath, options)` | `sock.waUploadToServer`; Baileys' content builder encrypts the media beforehand and deletes the temp files afterwards |
 | `onMsmsg` / `onReceipt` | `ws.on('CB:message')` / `ws.on('CB:receipt')` filtered to `@bot`, returning disposers |
 | `onSyncDRootSecret` | ref-counted observer on `proto.SyncActionData.decode` extracting `SyncActionValue` field `89`, gated by the host's `resyncAppState` window |
 
@@ -30,7 +30,7 @@ All protocol logic (`crypto.ts`, `syncd.ts`, `wire.ts`, `graphql.ts`, `media.ts`
   1. `botMessageKey = HKDF-SHA256(rootSecret, "Bot Message", 32)`
   2. `messageKey = HKDF-SHA256(botMessageKey, stanzaId + senderLidJid + botJid, 32)`
   3. Outbound AAD: `UTF8(stanzaId) || 0x00 || UTF8(senderLidJid)`; Inbound `msmsg` AAD: `UTF8(stanzaId) || 0x00 || UTF8(botJid)`.
-- **Outbound (`Companion -> @bot`):** The inner `proto.Message` (`conversation`, `imageMessage`, `documentMessage`, `audioMessage`, `videoMessage`, `stickerMessage`, or `ptvMessage` + `botMetadata.{timezone,capabilityMetadata}`) is encrypted with AES-256-GCM into `proto.Message.secretEncryptedMessage`, then Signal-encrypted for `<botJid>` (with `<device-identity>` attached on `pkmsg`, `type="media"` and `<enc mediatype="...">` for media stanzas). Simultaneously, a plaintext `deviceSentMessage` containing the inner message without `secretEncryptedMessage` is Signal-encrypted for the user's own primary device so the official client renders the sent message cleanly without a compatibility tombstone.
+- **Outbound (`Companion -> @bot`):** The inner `proto.Message` (built by Baileys' `generateWAMessageContent()` in `src/outbound.ts` + `botMetadata.{timezone,capabilityMetadata}`) is encrypted with AES-256-GCM into `proto.Message.secretEncryptedMessage`, then Signal-encrypted for `<botJid>` (with `<device-identity>` attached on `pkmsg`, `type="media"` and `<enc mediatype="...">` for media stanzas). Simultaneously, a plaintext `deviceSentMessage` containing the inner message without `secretEncryptedMessage` is Signal-encrypted for the user's own primary device so the official client renders the sent message cleanly without a compatibility tombstone.
 - **Inbound (`@bot -> Companion`):** Arrives in `<enc v="2" type="msmsg">` carrying a `proto.MessageSecretMessage` (`version = 2`, 12-byte IV, AES-256-GCM ciphertext + 16-byte tag).
   - **Padding behavior (live-verified):** Live Muse `msmsg` payloads are unpadded raw protobufs (e.g., trailing ASCII `'4'` = `0x34`). Baileys' `unpadRandomMax16` blindly strips `buf[buf.length - 1]` bytes and corrupts live Muse replies; `decryptMsmsgPayload` therefore keeps `stripValidPkcs7Padding`, which strips valid 1..16-byte PKCS#7 padding when present and preserves unpadded protobufs.
   - `protocolMessage.aiMetadataOperation.hatchMetadataSync.data` -> Hatch JSON control/telemetry events (`agent.status`, `identity.updated`, `channel.bootstrap`, `hitl.approval_record`, `notification`, `activity.updated`, `browser_task.presentation`, `ideas.snapshot`) and correlated RPC responses (`type: "res"`, with optional `body_encoding: "gzip"`).
@@ -55,9 +55,10 @@ All protocol logic (`crypto.ts`, `syncd.ts`, `wire.ts`, `graphql.ts`, `media.ts`
 
 ### Verified protocol semantics (P2.1–P2.7)
 
-1. **Outbound MMS media (`src/baileys-host.ts`, `src/manager.ts`, `src/media.ts`):**
+1. **Outbound MMS media (`src/outbound.ts`, `src/baileys-host.ts`, `src/media.ts`):**
    - Live 1:1 verification confirmed all 7 outbound media types (`image`, `document`, `audio`, `ptt`, `video`, `sticker`, `ptv`).
-   - Baileys' `MEDIA_PATH_MAP` does not include `ptt` or `ptv` entries, while `MEDIA_HKDF_KEY_MAPPING` maps `ptt -> Audio` and `ptv -> Video`. `createBaileysMuseHost.uploadMms()` therefore maps `ptt -> audio` and `ptv -> video` for `encryptedStream` / `waUploadToServer`, while preserving `<enc mediatype="ptt"|"ptv">` and `audioMessage.ptt` / `ptvMessage` in the WASA and `deviceSentMessage` protobufs.
+   - Baileys' builder encrypts and uploads `ptt` as `audio` and `ptv` as `video`; `<enc mediatype="ptt"|"ptv">` is derived from the final protobuf. For `ptv` contents Baileys drops `seconds`, `mimetype` and dimensions, so `src/outbound.ts` builds a `videoMessage` and renames it to `ptvMessage`.
+   - The server acks messages Muse ignores (`react`, `edit`, `delete`, `poll`, `event`), so `sendMessage()` rejects them; `relayMessage()` does not.
 2. **Rich response presentation events & resource metadata (`src/wire.ts`, `src/manager.ts`):**
    - For multi-part rich replies (e.g., shopping results), Muse sends a `full` `richResponseMessage` with `stream_event_row.event_name === "delta.presentation"` (carrying `payload.kind === "shopping_results"` and product images) followed by a second `full` `richResponseMessage` with `stream_event_row.event_name === "message.assistant"` (textual summary + `inline_widgets`).
    - `parseRichResponseMessage` exposes `eventName` and `eventPayload`, and parses JSON-stringified `stream_event_row.resources[*].metadata` objects (`domain`, `favicon_url`, etc.). `ask()` and `askStream()` do not terminate early on `delta.presentation`, while `message` / `messages.upsert` still emit both stanzas.

@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `sendMessage()` accepts `location`, `contacts` and `album` contents, plus `mentions`, `contextInfo` and `albumParentKey`.
+- Outbound media can be `{ url }` or `{ stream }`, not only bytes. Size, emptiness and MIME checks also apply to them, while they are read.
+- `quoted` option to reply to a message sent by this account.
+- `key` and `message` on `MuseSentMessage`.
+- `relayMessage()` to send any `proto.IMessage` without content checks.
+
+### Changed
+
+- **Breaking for custom `MuseHost` implementations:** `uploadMms(request)` is replaced by `uploadEncryptedMms(encFilePath, options)`, which receives a file Baileys already encrypted and returns `{ mediaUrl, directPath }`. `MmsUploadRequest` is replaced by `MmsUploadOptions`. Users of `createMuseManager(sock)` are not affected.
+- Outbound messages are built by Baileys' `generateWAMessageContent()`. Text is sent as `extendedTextMessage` instead of `conversation`, and missing media metadata (duration, thumbnail, dimensions) is filled in when Baileys can compute it.
+- `sendMessage()` rejects unknown content fields, and `react`, `edit`, `delete`, `poll` and `event`, which Muse ignores. Unknown fields used to be dropped silently.
+- `ask()` and `askStream()` reject albums, which Muse may answer in more than one turn.
+
 ## [0.3.2] - 2026-12-21
 
 ### Changed

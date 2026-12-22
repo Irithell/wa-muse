@@ -236,26 +236,22 @@ describe('baileys-host', () => {
     });
   });
 
-  it('maps ptt to audio and ptv to video when uploading media via waUploadToServer', async () => {
+  it('forwards the encrypted file to waUploadToServer and does not start an aborted upload', async () => {
     const mock = createMockSocket();
-    const uploadMediaTypes: string[] = [];
-    (mock.sock as unknown as Record<string, unknown>).waUploadToServer = async (
-      _filePath: string,
-      opts: { mediaType: string },
-    ) => {
-      uploadMediaTypes.push(opts.mediaType);
-      return {
-        mediaUrl: 'https://mmg.whatsapp.net/o1/v/t62/test.enc',
-        directPath: '/o1/v/t62/test.enc',
-      };
+    const calls: unknown[][] = [];
+    (mock.sock as unknown as Record<string, unknown>).waUploadToServer = async (...args: unknown[]) => {
+      calls.push(args);
+      return { mediaUrl: 'https://mmg.whatsapp.net/o1/v/t62/test.enc', directPath: '/o1/v/t62/test.enc' };
     };
-
     const host = createBaileysMuseHost(mock.sock);
-    await host.uploadMms({ bytes: new Uint8Array([1, 2, 3, 4]), mediaType: 'ptt' });
-    await host.uploadMms({ bytes: new Uint8Array([5, 6, 7, 8]), mediaType: 'ptv' });
-    await host.uploadMms({ bytes: new Uint8Array([9, 10, 11, 12]), mediaType: 'image' });
+    const options = { fileEncSha256B64: 'aGFzaA==', mediaType: 'image' as const, timeoutMs: 5 };
 
-    assert.deepEqual(uploadMediaTypes, ['audio', 'video', 'image']);
+    const result = await host.uploadEncryptedMms('/tmp/file-enc', options);
+    assert.equal(result.directPath, '/o1/v/t62/test.enc');
+    assert.deepEqual(calls, [['/tmp/file-enc', options]]);
+
+    await assert.rejects(host.uploadEncryptedMms('/tmp/file-enc', { ...options, signal: AbortSignal.abort() }));
+    assert.equal(calls.length, 1);
   });
 
   it('supports an injected SyncActionData decoder reference without patching global proto', () => {
